@@ -12,6 +12,8 @@
 export type SecretosCanal = {
   bootstrap: string;
   databaseUrl: string;
+  supabaseUrl?: string;
+  supabaseServiceKey?: string;
 };
 
 type Cache = { hasta: number; sec: SecretosCanal };
@@ -93,7 +95,17 @@ export async function cargarSecretos(
   const databaseUrl = (sec[NOMBRES[1]] ?? "").trim();
   if (!bootstrap || !databaseUrl)
     throw new Error("Infisical no trae CANAL_BOOTSTRAP ni CANAL_DATABASE_URL.");
-  cache = { hasta: ahora + 10 * 60_000, sec: { bootstrap, databaseUrl } };
+  cache = {
+    hasta: ahora + 10 * 60_000,
+    sec: {
+      bootstrap,
+      databaseUrl,
+      ...(sec.SUPABASE_URL ? { supabaseUrl: sec.SUPABASE_URL.trim() } : {}),
+      ...(sec.SUPABASE_SERVICE_ROLE_KEY
+        ? { supabaseServiceKey: sec.SUPABASE_SERVICE_ROLE_KEY.trim() }
+        : {}),
+    },
+  };
   return cache.sec;
 }
 

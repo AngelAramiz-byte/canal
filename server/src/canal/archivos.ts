@@ -1,0 +1,200 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import postgres from "postgres";
+
+/**
+ * Archivos del canal: los bytes van a Supabase Storage (o disco en local), y en
+ * `canal_tareas.adjuntos` solo viajan referencias `{id, nombre, bytes, sha256}`.
+ * Supabase free: 1 GB de storage y 50 MB por archivo; aquí el tope es 100 MB y
+ * se avisa. Auth: token de agente; descarga con URL firmada de 60 s.
+ */
+
+export type Adjunto = {
+  id: string;
+  nombre: string;
+  bytes: number;
+  sha256: string;
+  tipo: string | null;
+};
+
+export type ArchivosCfg = {
+  url?: string; // https://<ref>.supabase.co
+  serviceKey?: string; // service_role
+  bucket?: string; // canal
+  dir?: string; // local (dev)
+  databaseUrl?: string;
+};
+
+const MAX_BYTES = 100 * 1024 * 1024;
+
+function nombreSeguro(n: string): string {
+  const base = n.split(/[\\/]/).pop() ?? "archivo";
+  return base.replace(/[^\w.\- ]+/g, "_").slice(0, 120) || "archivo";
+}
+
+export function crearArchivos(cfg: ArchivosCfg) {
+  const bucket = cfg.bucket?.trim() || "canal";
+  const remoto = !!(cfg.url && cfg.serviceKey);
+  const dir = cfg.dir ?? "";
+  let db: ReturnType<typeof postgres> | null = null;
+  const con = () => {
+    if (!db) {
+      if (!cfg.databaseUrl) throw new Error("sin databaseUrl");
+      db = postgres(cfg.databaseUrl, {
+        max: 2,
+        idle_timeout: 20,
+        connect_timeout: 10,
+        prepare: false,
+      });
+    }
+    return db;
+  };
+
+  async function subir(
+    bytes: Uint8Array,
+    nombre: string,
+    tipo: string | null,
+    agenteId: string,
+  ): Promise<Adjunto> {
+    if (bytes.byteLength === 0) throw new Error("archivo vacío");
+    if (bytes.byteLength > MAX_BYTES)
+      throw new Error(
+        `archivo demasiado grande (${Math.round(bytes.byteLength / 1048576)} MB); tope 100 MB`,
+      );
+    const safe = nombreSeguro(nombre);
+    const id = randomUUID();
+    const path = `${agenteId}/${id}-${safe}`;
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+
+    if (remoto) {
+      const r = await fetch(
+        `${cfg.url}/storage/v1/object/${bucket}/${encodeURI(path)}`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${cfg.serviceKey}`,
+            "content-type": tipo || "application/octet-stream",
+            "x-upsert": "false",
+          },
+          body: bytes as unknown as BodyInit,
+          signal: AbortSignal.timeout(120_000),
+        },
+      );
+      if (!r.ok) {
+        const detalle = (await r.text().catch(() => "")).slice(0, 200);
+        throw new Error(`storage ${r.status}: ${detalle}`);
+      }
+    } else {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, `${id}-${safe}`), bytes);
+    }
+
+    const adj: Adjunto = {
+      id,
+      nombre: safe,
+      bytes: bytes.byteLength,
+      sha256,
+      tipo: tipo ?? null,
+    };
+    const sql = con();
+    await sql`insert into canal_archivos (id, nombre, bytes, sha256, bucket_path, tipo, subido_por)
+      values (${id}::uuid, ${adj.nombre}, ${adj.bytes}, ${adj.sha256}, ${path}, ${adj.tipo}, ${agenteId}::uuid)`;
+    return adj;
+  }
+
+  async function urlFirmada(
+    id: string,
+  ): Promise<{ adj: Adjunto; url: string }> {
+    const sql = con();
+    const rows =
+      await sql`select id::text, nombre, bytes::int as bytes, sha256, bucket_path, tipo
+      from canal_archivos where id = ${id}::uuid limit 1`;
+    const r = rows[0] as
+      | {
+          id: string;
+          nombre: string;
+          bytes: number;
+          sha256: string;
+          bucket_path: string;
+          tipo: string | null;
+        }
+      | undefined;
+    if (!r) throw new Error("no existe ese archivo");
+
+    if (remoto) {
+      const s = await fetch(
+        `${cfg.url}/storage/v1/object/sign/${bucket}/${encodeURI(r.bucket_path)}`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${cfg.serviceKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ expiresIn: 60 }),
+          signal: AbortSignal.timeout(20_000),
+        },
+      );
+      if (!s.ok) throw new Error(`storage sign ${s.status}`);
+      const j = (await s.json()) as { signedURL?: string };
+      if (!j.signedURL) throw new Error("sin URL firmada");
+      return {
+        adj: {
+          id: r.id,
+          nombre: r.nombre,
+          bytes: r.bytes,
+          sha256: r.sha256,
+          tipo: r.tipo,
+        },
+        url: `${cfg.url}/storage/v1${j.signedURL.startsWith("/") ? "" : "/"}${j.signedURL}`,
+      };
+    }
+
+    const local = join(dir, `${r.id}-${r.nombre}`);
+    if (!existsSync(local)) throw new Error("archivo ausente en disco");
+    return {
+      adj: {
+        id: r.id,
+        nombre: r.nombre,
+        bytes: r.bytes,
+        sha256: r.sha256,
+        tipo: r.tipo,
+      },
+      url: `file://${local}`,
+    };
+  }
+
+  async function leerLocal(
+    id: string,
+  ): Promise<{ datos: Uint8Array; adj: Adjunto }> {
+    const sql = con();
+    const rows =
+      await sql`select id::text, nombre, bytes::int as bytes, sha256, tipo
+      from canal_archivos where id = ${id}::uuid limit 1`;
+    const r = rows[0] as
+      | {
+          id: string;
+          nombre: string;
+          bytes: number;
+          sha256: string;
+          tipo: string | null;
+        }
+      | undefined;
+    if (!r) throw new Error("no existe ese archivo");
+    const local = join(dir, `${r.id}-${r.nombre}`);
+    return {
+      datos: readFileSync(local),
+      adj: {
+        id: r.id,
+        nombre: r.nombre,
+        bytes: r.bytes,
+        sha256: r.sha256,
+        tipo: r.tipo,
+      },
+    };
+  }
+
+  return { subir, urlFirmada, leerLocal, remoto, bucket, MAX_BYTES };
+}
+
+export type Archivos = ReturnType<typeof crearArchivos>;

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import postgres from "postgres";
 
 /**
- * Padrón + bandeja del canal. Dos motores, misma forma:
+ * PadrÃƒÂ³n + bandeja del canal. Dos motores, misma forma:
  * - archivos (local/dev): `canal-agentes.json` + `<id>.tarea/.en_proceso/.resultado.json`
  * - Supabase Postgres (Render): tablas `canal_agentes` / `canal_tareas`
  *   (ver `recursos/sql-para-dueno/03_canal.sql`).
@@ -27,7 +27,7 @@ export type Agente = {
   creada: string;
 };
 
-/** Recipiente age (`age1...`, X25519): lo único que viaja al server. */
+/** Recipiente age (`age1...`, X25519): lo ÃƒÂºnico que viaja al server. */
 export const AGE_RE = /^age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$/;
 
 export type Fase = "pendiente" | "en_proceso" | "listo" | "error" | "papelera";
@@ -40,6 +40,7 @@ export type DocTarea = {
   dir?: string;
   sesion?: string;
   destino?: string;
+  adjuntos?: string[];
   creada: string;
   estado: string;
   canal: "v1";
@@ -394,7 +395,7 @@ export class ArchivoStore implements CanalStore {
   }
 }
 
-/** Motor Supabase Postgres (Render). Conexión perezosa: no toca la BD al arrancar. */
+/** Motor Supabase Postgres (Render). ConexiÃƒÂ³n perezosa: no toca la BD al arrancar. */
 export class SupaStore implements CanalStore {
   private db: ReturnType<typeof postgres> | null = null;
   constructor(private url: string) {}
@@ -451,9 +452,10 @@ export class SupaStore implements CanalStore {
   async crearTarea(doc: DocTarea) {
     const sql = this.con();
     try {
-      await sql`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, estado, creada)
+      await sql`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, estado, creada)
         values (${doc.id}, ${doc.de}, ${doc.para}, ${doc.tarea},
           ${doc.dir ?? null}, ${doc.sesion ?? null}, ${doc.destino ?? null},
+          ${doc.adjuntos?.length ? JSON.stringify(doc.adjuntos) : null}::jsonb,
           'pendiente', ${doc.creada})`;
       return true;
     } catch (e) {
@@ -466,7 +468,7 @@ export class SupaStore implements CanalStore {
     const sql = this.con();
     const rows =
       await sql`select id, de, para, tarea, dir, sesion, destino, estado,
-        resumen, por, creada, terminada, null as papelera from canal_tareas where id = ${id} limit 1`;
+        resumen, por, creada, terminada, adjuntos, null as papelera from canal_tareas where id = ${id} limit 1`;
     let r = rows[0] as unknown as
       | (DocTarea & { papelera?: unknown })
       | undefined;
@@ -483,7 +485,7 @@ export class SupaStore implements CanalStore {
     const sql = this.con();
     const rows =
       await sql`select id, de, para, tarea, dir, sesion, destino, estado,
-        resumen, por, creada, terminada from canal_tareas
+        resumen, por, creada, terminada, adjuntos from canal_tareas
       where para = ${agenteId} or para::text = ${nombre}
       order by creada desc limit 50`;
     return (rows as unknown as DocTarea[]).map((r) => ({

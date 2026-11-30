@@ -305,6 +305,33 @@ describe("canal v1: identidad por agente", () => {
     }
   });
 
+  test("archivos sin storage: 503 (y sin token 401)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canal-"));
+    try {
+      const a = app(dir);
+      const g = await registrar(a, "grokbot");
+      expect((await req(a, "POST", "/api/canal/archivos", {})).status).toBe(
+        401,
+      );
+      expect(
+        (await req(a, "POST", "/api/canal/archivos", {}, g.body.token)).status,
+      ).toBe(503);
+      expect(
+        (
+          await req(
+            a,
+            "GET",
+            "/api/canal/archivos/no-uuid",
+            undefined,
+            g.body.token,
+          )
+        ).status,
+      ).toBe(503);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("yo: sin token 401, con token 200", async () => {
     const dir = mkdtempSync(join(tmpdir(), "canal-"));
     try {

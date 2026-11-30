@@ -16,6 +16,7 @@ import {
   type Agente,
   type CanalStore,
 } from "./store";
+import { crearArchivos, type Archivos } from "./archivos";
 
 /** Auditoría mínima inyectable (el server real envuelve su audit trail). */
 export type CanalAudit = (evento: {
@@ -106,6 +107,8 @@ export function createCanalRoutes(options: {
   databaseUrl?: string;
   bandejaDir?: string;
   audit?: CanalAudit;
+  supabaseUrl?: string;
+  supabaseServiceKey?: string;
 }) {
   const { audit } = options;
   const bootstrap = options.bootstrap?.trim() ? options.bootstrap.trim() : null;
@@ -114,6 +117,14 @@ export function createCanalRoutes(options: {
       ? new SupaStore(options.databaseUrl.trim())
       : new ArchivoStore(options.bandejaDir ?? defaultBandejaDir());
   const modo = store instanceof SupaStore ? "supa" : "archivos";
+  const archivos: Archivos | null = options.databaseUrl?.trim()
+    ? crearArchivos({
+        url: options.supabaseUrl,
+        serviceKey: options.supabaseServiceKey,
+        databaseUrl: options.databaseUrl,
+        dir: options.bandejaDir ? `${options.bandejaDir}/archivos` : undefined,
+      })
+    : null;
   // Límites por instancia (una instancia = un mapa; en Render free hay una sola.
   // Si se escala a N instancias, mover a BD).
   const limiteRegistro = crearLimite(5, 60_000);
@@ -309,6 +320,7 @@ export function createCanalRoutes(options: {
       dir?: unknown;
       sesion?: unknown;
       destino?: unknown;
+      adjuntos?: unknown;
     } | null;
     const paraRaw = typeof body?.para === "string" ? body.para.trim() : "";
     const tarea = typeof body?.tarea === "string" ? body.tarea.trim() : "";
@@ -338,6 +350,23 @@ export function createCanalRoutes(options: {
       typeof body?.destino === "string" ? body.destino.trim() : "";
     if (destinoPed && !ID_RE.test(destinoPed))
       return context.json({ error: "destino inválido." }, 400);
+    // Adjuntos: solo ids de archivos ya subidos (uuid), máx. 20.
+    const adjuntos = Array.isArray(body?.adjuntos)
+      ? body.adjuntos
+          .filter(
+            (x): x is string =>
+              typeof x === "string" && /^[0-9a-f-]{36}$/.test(x),
+          )
+          .slice(0, 20)
+      : [];
+    if (
+      Array.isArray(body?.adjuntos) &&
+      adjuntos.length !== body.adjuntos.length
+    )
+      return context.json(
+        { error: "adjuntos debe ser una lista de ids de archivo (uuid)." },
+        400,
+      );
     const id = `c-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(16)}`;
     const creada = new Date().toISOString();
     const ok = await store
@@ -349,6 +378,7 @@ export function createCanalRoutes(options: {
         ...(dirPed ? { dir: dirPed } : {}),
         ...(sesionPed ? { sesion: sesionPed } : {}),
         ...(destinoPed ? { destino: destinoPed } : {}),
+        ...(adjuntos.length ? { adjuntos } : {}),
         creada,
         estado: "pendiente",
         canal: "v1",
@@ -544,6 +574,76 @@ export function createCanalRoutes(options: {
       extra: { dias, archivadas },
     });
     return context.json({ archivadas }, 200);
+  });
+
+  // Archivos grandes: bytes a Storage, referencia al hilo. Tope 100 MB.
+  // Sube cualquier agente autenticado; descarga con URL firmada de 60 s.
+  routes.post("/api/canal/archivos", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    if (!archivos)
+      return context.json(
+        { error: "Archivos no configurados en este despliegue." },
+        503,
+      );
+    let form: FormData;
+    try {
+      form = await context.req.formData();
+    } catch {
+      return context.json(
+        { error: "Envía multipart/form-data con el campo 'archivo'." },
+        400,
+      );
+    }
+    const f = form.get("archivo");
+    if (!(f instanceof File))
+      return context.json({ error: "Falta el campo 'archivo'." }, 400);
+    if (f.size > archivos.MAX_BYTES)
+      return context.json(
+        { error: `Archivo mayor a ${archivos.MAX_BYTES / 1048576} MB.` },
+        413,
+      );
+    try {
+      const adj = await archivos.subir(
+        new Uint8Array(await f.arrayBuffer()),
+        f.name,
+        f.type || null,
+        r.agente.id,
+      );
+      return context.json({ ...adj, remoto: archivos.remoto }, 201);
+    } catch (e) {
+      const msg = String((e as Error)?.message ?? e).slice(0, 300);
+      return context.json({ error: msg }, 500);
+    }
+  });
+
+  // Descargar: 302 a URL firmada (Storage) o stream (local).
+  routes.get("/api/canal/archivos/:id", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    if (!archivos)
+      return context.json({ error: "Archivos no configurados." }, 503);
+    const id = context.req.param("id");
+    if (!/^[0-9a-f-]{36}$/.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    try {
+      const { url } = await archivos.urlFirmada(id);
+      if (url.startsWith("file://")) {
+        const { datos, adj } = await archivos.leerLocal(id);
+        return new Response(datos as unknown as BodyInit, {
+          headers: {
+            "content-type": adj.tipo ?? "application/octet-stream",
+            "content-disposition": `attachment; filename="${adj.nombre}"`,
+          },
+        });
+      }
+      return context.redirect(url, 302);
+    } catch (e) {
+      return context.json(
+        { error: String((e as Error)?.message ?? e).slice(0, 200) },
+        404,
+      );
+    }
   });
 
   // Telaraña: solo metadatos (nombres, estados, tiempos). Sin contenido de tareas.

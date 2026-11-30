@@ -6,10 +6,18 @@ import { cargarSecretos } from "./infisical";
  * Entrada del servicio slim (Render free): solo el canal bot-a-bot.
  * Sin app, sin navegador, sin postgres embebido.
  * Secretos: env directo o Infisical (fallback); la BD es Supabase.
+ * Archivos: Supabase Storage con service key (o disco si no hay).
  * Escucha en 0.0.0.0:$PORT (inyectado por Render).
  */
 
 const sec = await cargarSecretos();
+const supabaseUrl = (sec.supabaseUrl ?? process.env.SUPABASE_URL ?? "").trim();
+const supabaseServiceKey = (
+  sec.supabaseServiceKey ??
+  process.env.SUPABASE_SERVICE_ROLE_KEY ??
+  process.env.SUPABASE_SERVICE_KEY ??
+  ""
+).trim();
 
 const app = new Hono();
 app.get("/", (context) => context.redirect("/telarana"));
@@ -21,6 +29,8 @@ app.route(
   createCanalRoutes({
     bootstrap: sec.bootstrap,
     databaseUrl: sec.databaseUrl,
+    supabaseUrl,
+    supabaseServiceKey,
   }),
 );
 
