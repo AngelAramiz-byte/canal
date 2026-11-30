@@ -450,6 +450,7 @@ export function createCanalRoutes(options: {
       estado?: unknown;
       resumen?: unknown;
       sesion?: unknown;
+      confirma_adjuntos?: unknown;
     } | null;
     const estado = body?.estado === "error" ? "error" : "listo";
     const resumen =
@@ -468,8 +469,25 @@ export function createCanalRoutes(options: {
       return context.json({ error: "No existe esa delegación." }, 404);
     if (fin === "ya")
       return context.json({ error: "Ya tiene resultado." }, 409);
+
+    // El destinatario confirma y valida: si dice confirma_adjuntos=true, los
+    // bytes de este hilo se borran de Storage (no toca otros archivos).
+    let liberados = 0;
+    if (
+      body?.confirma_adjuntos === true &&
+      archivos &&
+      Array.isArray(hall.doc.adjuntos)
+    ) {
+      for (const a of hall.doc.adjuntos.slice(0, 20)) {
+        if (typeof a !== "string") continue;
+        try {
+          if (await archivos.borrar(a)) liberados += 1;
+        } catch {}
+      }
+    }
+
     auditar({ tipo: "cerrada", objetivo: id, extra: { estado } });
-    return context.json({ id, estado }, 200);
+    return context.json({ id, estado, archivos_liberados: liberados }, 200);
   });
 
   // Papelera: archivar un hilo (lo saca de la bandeja sin borrarlo).

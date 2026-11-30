@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import postgres from "postgres";
 
@@ -194,7 +200,78 @@ export function crearArchivos(cfg: ArchivosCfg) {
     };
   }
 
-  return { subir, urlFirmada, leerLocal, remoto, bucket, MAX_BYTES };
+  async function purgar(dias: number): Promise<number> {
+    const sql = con();
+    const corte = new Date(Date.now() - dias * 86_400_000).toISOString();
+    const viejos =
+      await sql`select id::text, bucket_path from canal_archivos where creada < ${corte} limit 500`;
+    let n = 0;
+    for (const r of viejos as unknown as {
+      id: string;
+      bucket_path: string;
+    }[]) {
+      try {
+        if (remoto) {
+          await fetch(
+            `${cfg.url}/storage/v1/object/${bucket}/${encodeURI(r.bucket_path)}`,
+            {
+              method: "DELETE",
+              headers: { authorization: `Bearer ${cfg.serviceKey}` },
+              signal: AbortSignal.timeout(20_000),
+            },
+          );
+        } else {
+          try {
+            rmSync(join(dir, r.bucket_path.split("/").pop() ?? ""), {
+              force: true,
+            });
+          } catch {}
+        }
+        await sql`delete from canal_archivos where id = ${r.id}::uuid`;
+        n += 1;
+      } catch {}
+    }
+    return n;
+  }
+
+  async function borrar(id: string): Promise<boolean> {
+    const sql = con();
+    const rows =
+      await sql`select bucket_path from canal_archivos where id = ${id}::uuid limit 1`;
+    const r = rows[0] as { bucket_path: string } | undefined;
+    if (!r) return false;
+    if (remoto) {
+      const d = await fetch(
+        `${cfg.url}/storage/v1/object/${bucket}/${encodeURI(r.bucket_path)}`,
+        {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${cfg.serviceKey}` },
+          signal: AbortSignal.timeout(30_000),
+        },
+      );
+      if (!d.ok && d.status !== 404)
+        throw new Error(`storage delete ${d.status}`);
+    } else {
+      try {
+        rmSync(join(dir, r.bucket_path.split("/").pop() ?? ""), {
+          force: true,
+        });
+      } catch {}
+    }
+    await sql`delete from canal_archivos where id = ${id}::uuid`;
+    return true;
+  }
+
+  return {
+    subir,
+    urlFirmada,
+    leerLocal,
+    purgar,
+    borrar,
+    remoto,
+    bucket,
+    MAX_BYTES,
+  };
 }
 
 export type Archivos = ReturnType<typeof crearArchivos>;
