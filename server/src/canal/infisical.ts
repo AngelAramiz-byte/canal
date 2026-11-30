@@ -14,6 +14,7 @@ export type SecretosCanal = {
   databaseUrl: string;
   supabaseUrl?: string;
   supabaseServiceKey?: string;
+  fuente?: "env" | "infisical";
 };
 
 type Cache = { hasta: number; sec: SecretosCanal };
@@ -67,7 +68,8 @@ export async function cargarSecretos(
 ): Promise<SecretosCanal> {
   const bEnv = (env.CANAL_BOOTSTRAP ?? "").trim();
   const dEnv = (env.CANAL_DATABASE_URL ?? "").trim();
-  if (bEnv && dEnv) return { bootstrap: bEnv, databaseUrl: dEnv };
+  if (bEnv && dEnv)
+    return { bootstrap: bEnv, databaseUrl: dEnv, fuente: "env" };
 
   const id = (env.INFISICAL_CLIENT_ID ?? "").trim();
   const secret = (env.INFISICAL_CLIENT_SECRET ?? "").trim();
@@ -100,6 +102,7 @@ export async function cargarSecretos(
     sec: {
       bootstrap,
       databaseUrl,
+      fuente: "infisical",
       ...(sec.SUPABASE_URL ? { supabaseUrl: sec.SUPABASE_URL.trim() } : {}),
       ...(sec.SUPABASE_SERVICE_ROLE_KEY
         ? { supabaseServiceKey: sec.SUPABASE_SERVICE_ROLE_KEY.trim() }

@@ -12,7 +12,7 @@ import postgres from "postgres";
 /**
  * Archivos del canal: los bytes van a Supabase Storage (o disco en local), y en
  * `canal_tareas.adjuntos` solo viajan referencias `{id, nombre, bytes, sha256}`.
- * Supabase free: 1 GB de storage y 50 MB por archivo; aquí el tope es 100 MB y
+ * Supabase free: 1 GB de storage y 50 MB por archivo; aquÃ­ el tope es 100 MB y
  * se avisa. Auth: token de agente; descarga con URL firmada de 60 s.
  */
 
@@ -63,7 +63,7 @@ export function crearArchivos(cfg: ArchivosCfg) {
     tipo: string | null,
     agenteId: string,
   ): Promise<Adjunto> {
-    if (bytes.byteLength === 0) throw new Error("archivo vacío");
+    if (bytes.byteLength === 0) throw new Error("archivo vacÃ­o");
     if (bytes.byteLength > MAX_BYTES)
       throw new Error(
         `archivo demasiado grande (${Math.round(bytes.byteLength / 1048576)} MB); tope 100 MB`,
@@ -80,6 +80,7 @@ export function crearArchivos(cfg: ArchivosCfg) {
           method: "POST",
           headers: {
             authorization: `Bearer ${cfg.serviceKey}`,
+            apikey: cfg.serviceKey!,
             "content-type": tipo || "application/octet-stream",
             "x-upsert": "false",
           },
@@ -135,6 +136,7 @@ export function crearArchivos(cfg: ArchivosCfg) {
           method: "POST",
           headers: {
             authorization: `Bearer ${cfg.serviceKey}`,
+            apikey: cfg.serviceKey!,
             "content-type": "application/json",
           },
           body: JSON.stringify({ expiresIn: 60 }),
@@ -216,7 +218,10 @@ export function crearArchivos(cfg: ArchivosCfg) {
             `${cfg.url}/storage/v1/object/${bucket}/${encodeURI(r.bucket_path)}`,
             {
               method: "DELETE",
-              headers: { authorization: `Bearer ${cfg.serviceKey}` },
+              headers: {
+                authorization: `Bearer ${cfg.serviceKey}`,
+                apikey: cfg.serviceKey!,
+              },
               signal: AbortSignal.timeout(20_000),
             },
           );
@@ -245,7 +250,10 @@ export function crearArchivos(cfg: ArchivosCfg) {
         `${cfg.url}/storage/v1/object/${bucket}/${encodeURI(r.bucket_path)}`,
         {
           method: "DELETE",
-          headers: { authorization: `Bearer ${cfg.serviceKey}` },
+          headers: {
+            authorization: `Bearer ${cfg.serviceKey}`,
+            apikey: cfg.serviceKey!,
+          },
           signal: AbortSignal.timeout(30_000),
         },
       );
@@ -262,12 +270,29 @@ export function crearArchivos(cfg: ArchivosCfg) {
     return true;
   }
 
+  async function estado(): Promise<"ok" | "error" | "sin-config"> {
+    if (!remoto) return dir ? "ok" : "sin-config";
+    try {
+      const r = await fetch(`${cfg.url}/storage/v1/bucket/${bucket}`, {
+        headers: {
+          authorization: `Bearer ${cfg.serviceKey}`,
+          apikey: cfg.serviceKey!,
+        },
+        signal: AbortSignal.timeout(8_000),
+      });
+      return r.ok ? "ok" : "error";
+    } catch {
+      return "error";
+    }
+  }
+
   return {
     subir,
     urlFirmada,
     leerLocal,
     purgar,
     borrar,
+    estado,
     remoto,
     bucket,
     MAX_BYTES,

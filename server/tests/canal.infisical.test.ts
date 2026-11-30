@@ -5,13 +5,13 @@ function env(base: Record<string, string>) {
   return base as unknown as NodeJS.ProcessEnv;
 }
 
-describe("infisical: orden env → nube → error", () => {
+describe("infisical: orden env â†’ nube â†’ error", () => {
   test("env completo no toca red", async () => {
     _limpiarCache();
     const sec = await cargarSecretos(
       env({ CANAL_BOOTSTRAP: "b", CANAL_DATABASE_URL: "postgresql://x" }),
     );
-    expect(sec).toEqual({ bootstrap: "b", databaseUrl: "postgresql://x" });
+    expect(sec).toMatchObject({ bootstrap: "b", databaseUrl: "postgresql://x", fuente: "env" });
   });
 
   test("sin nada: error claro", async () => {
@@ -19,7 +19,7 @@ describe("infisical: orden env → nube → error", () => {
     await expect(cargarSecretos(env({}))).rejects.toThrow("Sin secretos");
   });
 
-  test("vía nube con fetch simulado + caché", async () => {
+  test("vÃ­a nube con fetch simulado + cachÃ©", async () => {
     _limpiarCache();
     let llamadas = 0;
     const real = globalThis.fetch;
@@ -44,10 +44,10 @@ describe("infisical: orden env → nube → error", () => {
         INFISICAL_PROJECT_ID: "p",
       });
       const s1 = await cargarSecretos(e);
-      expect(s1).toEqual({ bootstrap: "nb", databaseUrl: "nd" });
+      expect(s1).toMatchObject({ bootstrap: "nb", databaseUrl: "nd", fuente: "infisical" });
       const s2 = await cargarSecretos(e);
       expect(s2).toEqual(s1);
-      expect(llamadas).toBe(2); // login + lectura; la segunda va al caché
+      expect(llamadas).toBe(2); // login + lectura; la segunda va al cachÃ©
     } finally {
       globalThis.fetch = real;
       _limpiarCache();

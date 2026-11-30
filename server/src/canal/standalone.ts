@@ -11,6 +11,7 @@ import { cargarSecretos } from "./infisical";
  */
 
 const sec = await cargarSecretos();
+console.info(`secretos: ${sec.fuente ?? "env"}`);
 const supabaseUrl = (sec.supabaseUrl ?? process.env.SUPABASE_URL ?? "").trim();
 const supabaseServiceKey = (
   sec.supabaseServiceKey ??

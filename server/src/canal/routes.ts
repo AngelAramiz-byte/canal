@@ -161,9 +161,18 @@ export function createCanalRoutes(options: {
   };
 
   // Salud rápida (warm-up y cron anti-sueño; no toca la BD).
-  routes.get("/api/canal/salud", (context) =>
-    context.json({ ok: true, modo, ahora: new Date().toISOString() }),
-  );
+  routes.get("/api/canal/salud", async (context) => {
+    const storage = archivos
+      ? await archivos.estado().catch(() => "error" as const)
+      : "sin-config";
+    context.header("cache-control", "no-store");
+    return context.json({
+      ok: true,
+      modo,
+      storage,
+      ahora: new Date().toISOString(),
+    });
+  });
 
   // Registro: una vez por agente, con el secreto de alta. Devuelve el token UNA vez.
   routes.post("/api/canal/agentes/registrar", async (context) => {
