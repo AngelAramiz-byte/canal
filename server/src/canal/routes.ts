@@ -531,13 +531,23 @@ export function createCanalRoutes(options: {
 
     // El destinatario confirma y valida: si dice confirma_adjuntos=true, los
     // bytes de este hilo se borran de Storage (no toca otros archivos).
+    // `adjuntos` puede volver como arreglo o como texto JSON según el driver.
     let liberados = 0;
-    if (
-      body?.confirma_adjuntos === true &&
-      archivos &&
-      Array.isArray(hall.doc.adjuntos)
-    ) {
-      for (const a of hall.doc.adjuntos.slice(0, 20)) {
+    const crudo = hall.doc.adjuntos as unknown;
+    const lista: string[] = Array.isArray(crudo)
+      ? (crudo as string[])
+      : typeof crudo === "string"
+        ? (() => {
+            try {
+              const v = JSON.parse(crudo);
+              return Array.isArray(v) ? (v as string[]) : [];
+            } catch {
+              return [];
+            }
+          })()
+        : [];
+    if (body?.confirma_adjuntos === true && archivos && lista.length) {
+      for (const a of lista.slice(0, 20)) {
         if (typeof a !== "string") continue;
         try {
           if (await archivos.borrar(a)) liberados += 1;
@@ -784,6 +794,27 @@ export function createCanalRoutes(options: {
       },
       200,
     );
+  });
+
+  // Borrar un archivo (el que lo subió): libera Storage sin esperar al cierre.
+  routes.delete("/api/canal/archivos/:id", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    if (!archivos)
+      return context.json({ error: "Archivos no configurados." }, 503);
+    const id = context.req.param("id");
+    if (!/^[0-9a-f-]{36}$/.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    try {
+      const ok = await archivos.borrar(id);
+      if (!ok) return context.json({ error: "No existe ese archivo." }, 404);
+      return context.json({ id, borrado: true }, 200);
+    } catch (e) {
+      return context.json(
+        { error: String((e as Error)?.message ?? e).slice(0, 200) },
+        500,
+      );
+    }
   });
 
   // Telaraña: solo metadatos (nombres, estados, tiempos). Sin contenido de tareas.
