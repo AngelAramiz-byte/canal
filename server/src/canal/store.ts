@@ -89,6 +89,9 @@ export interface CanalStore {
   ): Promise<"ok" | "no" | "ajeno" | "ya">;
   purgar(corteIso: string): Promise<number>;
   papelera(agenteId: string, nombre: string): Promise<DocTarea[]>;
+  pendientesViejas(
+    horas: number,
+  ): Promise<{ para: string; nombre: string; total: number; ids: string[] }[]>;
   telarana(): Promise<{
     nodos: NodoTelarana[];
     aristas: AristaTelarana[];
@@ -346,6 +349,32 @@ export class ArchivoStore implements CanalStore {
     });
     return out.slice(0, 50);
   }
+  async pendientesViejas(horas: number) {
+    const corte = new Date(Date.now() - horas * 3_600_000).toISOString();
+    const por: Record<string, string[]> = {};
+    let archivos: string[] = [];
+    try {
+      archivos = readdirSync(this.dir);
+    } catch {
+      return [];
+    }
+    for (const f of archivos) {
+      if (f.startsWith("_") || f.startsWith(".")) continue;
+      if (!f.endsWith(".tarea.json")) continue;
+      const doc = leerJson(join(this.dir, f));
+      if (!doc || typeof doc.creada !== "string" || doc.creada >= corte)
+        continue;
+      const para = typeof doc.para === "string" ? doc.para : "?";
+      (por[para] ??= []).push(doc.id);
+    }
+    const nombres = new Map(this.leerReg().map((a) => [a.id, a.nombre]));
+    return Object.entries(por).map(([para, ids]) => ({
+      para,
+      nombre: nombres.get(para) ?? para,
+      total: ids.length,
+      ids: ids.slice(0, 20),
+    }));
+  }
   async telarana() {
     const nombres = new Map<string, string>();
     for (const a of this.leerReg()) nombres.set(a.id, a.nombre);
@@ -567,6 +596,22 @@ export class SupaStore implements CanalStore {
       canal: "v1" as const,
     }));
   }
+  async pendientesViejas(horas: number) {
+    const sql = this.con();
+    const corte = new Date(Date.now() - horas * 3_600_000).toISOString();
+    const rows =
+      (await sql`select t.para::text as para, coalesce(a.nombre, t.para::text) as nombre,
+        count(*)::int as total, (array_agg(t.id order by t.creada asc))[1:20] as ids
+      from canal_tareas t left join canal_agentes a on a.id = t.para
+      where t.estado = 'pendiente' and t.creada < ${corte}
+      group by t.para, a.nombre order by total desc limit 50`) as unknown as {
+        para: string;
+        nombre: string;
+        total: number;
+        ids: string[];
+      }[];
+    return rows.map((r) => ({ ...r, ids: r.ids ?? [] }));
+  }
   async telarana() {
     const sql = this.con();
     const agentes =
@@ -610,17 +655,20 @@ export class SupaStore implements CanalStore {
         },
       ]),
     );
-    const pend = await sql`select t.id, d.nombre as de, p.nombre as para, t.creada
+    const pend =
+      await sql`select t.id, d.nombre as de, p.nombre as para, t.creada
       from canal_tareas t
       left join canal_agentes d on d.id = t.de
       left join canal_agentes p on p.id = t.para
       where t.estado = 'pendiente' order by t.creada asc limit 50`;
-    const pendientes = (pend as unknown as {
-      id: string;
-      de: string | null;
-      para: string | null;
-      creada: string;
-    }[]).map((t) => ({
+    const pendientes = (
+      pend as unknown as {
+        id: string;
+        de: string | null;
+        para: string | null;
+        creada: string;
+      }[]
+    ).map((t) => ({
       id: t.id,
       de: t.de ?? "?",
       para: t.para ?? "?",

@@ -69,6 +69,11 @@ const TELARANA_HTML = [
   "td.r{text-align:right;color:#7f8da3;white-space:nowrap}",
   "tr{cursor:pointer}tr.sel td{background:#152741}",
   "path{cursor:pointer}",
+  "#barra{display:flex;gap:6px;margin:2px 0 8px}",
+  "#q{flex:1;min-width:0;background:#0f1520;border:1px solid #26324a;color:#dfe6f3;border-radius:6px;padding:6px 8px;font-size:12px}",
+  "#rec{background:#1d2b44;border:1px solid #33507d;color:#cfe0ff;border-radius:6px;padding:6px 8px;font-size:11px;cursor:pointer}",
+  "#rec:hover{background:#24385a}",
+  "#msg{font-size:11px;color:#8fa3c0;margin-bottom:6px;min-height:14px}",
   ".dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}",
   ".ag{color:#cfe0ff}#ar{color:#7f8da3}",
   "svg{display:block;width:100%;height:100%}",
@@ -76,7 +81,11 @@ const TELARANA_HTML = [
   "</style></head><body>",
   "<header><b>Telara&ntilde;a del canal bot-a-bot</b> &middot; <span id='res'>…</span></header>",
   "<div id='ley'>pendiente &#9679; en proceso &#9679; listo &#9679; error &#9679; · flechas = de → para · auto-refresca 5 s · solo metadatos</div>",
-  "<aside><h2>Pendientes</h2><table id='pend'><tbody></tbody></table><h2>Últimas interacciones</h2><table id='tabla'><tbody></tbody></table></aside>",
+  "<aside><div id='barra'><input id='q' placeholder='Filtrar agente o id…' autocomplete='off'>",
+  "<button id='rec' title='Avisar a cada agente de sus pendientes con más de 24 h'>Recordar +24 h</button></div>",
+  "<div id='msg'></div>",
+  "<h2>Pendientes</h2><table id='pend'><tbody></tbody></table>",
+  "<h2>Últimas interacciones</h2><table id='tabla'><tbody></tbody></table></aside>",
   "<svg id='red' viewBox='0 0 760 620'></svg>",
   "<div id='pie'>—</div>",
   "<script>",
@@ -122,14 +131,23 @@ const TELARANA_HTML = [
   "function fila(ar){var tr=document.createElement('tr');tr.setAttribute('data-id',ar.id);",
   "tr.onclick=function(){seleccionar(ar.id);};",
   "tr.innerHTML='<td><span class=\"dot\" style=\"background:'+(COL[ar.estado]||'#888')+'\"></span><span class=\"ag\">'+ar.de+'</span> <span class=\"ar\">→</span> <span class=\"ag\">'+ar.para+'</span></td>'",
-  "+'<td class=\"r\">'+ar.estado+'<br>'+hora(ar.ts)+'</td>';return tr;}",
+  "+'<td class=\"r\">'+ar.estado+'<br>'+hora(ar.ts)+'<br><span style=\"color:#4d5c75\">'+String(ar.id).slice(0,10)+'</span></td>';return tr;}",
   "d.aristas.slice(0,40).forEach(function(ar){tb.appendChild(fila(ar));});",
   "var pn=document.querySelector('#pend tbody');pn.innerHTML='';",
   "(d.pendientes||d.aristas.filter(function(ar){return ar.estado==='pendiente';})).slice(-20).reverse().forEach(function(ar){pn.appendChild(fila(ar));});",
   "var por={};d.aristas.forEach(function(ar){por[ar.estado]=(por[ar.estado]||0)+1;});",
   "document.getElementById('res').textContent=d.nodos.length+' agentes · '+d.aristas.length+' hilos · '+(por.pendiente||0)+' pendientes';",
   "document.getElementById('pie').textContent='Actualizado '+new Date().toLocaleTimeString()+' · '+JSON.stringify(por);}",
-  "async function tic(){try{var r=await fetch('/api/canal/telarana');dibujar(await r.json());}catch(e){}}",
+  "async function tic(){try{var r=await fetch('/api/canal/telarana');dibujar(await r.json());aplicarFiltro();}catch(e){}}",
+  "function aplicarFiltro(){var v=(document.getElementById('q').value||'').toLowerCase();",
+  "var trs=document.querySelectorAll('#tabla tbody tr,#pend tbody tr');",
+  "for(var i=0;i<trs.length;i++){trs[i].style.display=(!v||trs[i].textContent.toLowerCase().indexOf(v)>=0)?'':'none';}}",
+  "document.getElementById('q').addEventListener('input',aplicarFiltro);",
+  "document.getElementById('rec').addEventListener('click',async function(){",
+  "var m=document.getElementById('msg');m.textContent='Enviando…';",
+  "try{var r=await fetch('/api/canal/pendientes/recordar',{method:'POST',headers:{'content-type':'application/json'},body:'{\"horas\":24}'});",
+  "var j=await r.json();m.textContent=r.ok?('Recordatorios enviados: '+(j.enviados||0)+' de '+(j.grupos||0)+' grupos'):('Error: '+(j.error||r.status));}",
+  "catch(e){m.textContent='Error de red';}});",
   "tic();setInterval(tic,5000);",
   "</script></body></html>",
 ].join("\n");
@@ -703,6 +721,69 @@ export function createCanalRoutes(options: {
         404,
       );
     }
+  });
+
+  // Recordatorio de pendientes viejos: agrupa por destinatario y le deja un
+  // hilo con los ids, para que revise y cierre. No cierra nada por sí mismo.
+  // Sin auth a propósito (acción de mantenimiento), limitada a 1/min por IP.
+  routes.post("/api/canal/pendientes/recordar", async (context) => {
+    if (!limiteRegistro(`rec:${ipDe(context)}`))
+      return context.json({ error: "Espera un minuto." }, 429);
+    const body = (await context.req.json().catch(() => null)) as {
+      horas?: unknown;
+    } | null;
+    const horas =
+      typeof body?.horas === "number" && Number.isFinite(body.horas)
+        ? Math.max(1, Math.min(720, Math.floor(body.horas)))
+        : 24;
+    const grupos = await store.pendientesViejas(horas).catch(() => []);
+    if (!grupos.length)
+      return context.json({ horas, grupos: 0, enviados: 0 }, 200);
+
+    const emisor =
+      (await store.porNombre("orquestador").catch(() => null)) ??
+      (await store.porNombre("openbot-vm").catch(() => null));
+    if (!emisor)
+      return context.json(
+        { error: "No hay agente emisor (orquestador/openbot-vm)." },
+        503,
+      );
+
+    let enviados = 0;
+    for (const g of grupos) {
+      const id = `r-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(16)}`;
+      const tarea =
+        `Recordatorio de revisión (${g.total} pendientes con más de ${horas} h). ` +
+        `Revisa, cierra o archiva lo que ya terminó; si sigue vivo, responde con su estado. ` +
+        `Ids: ${g.ids.join(", ")}${g.total > g.ids.length ? " …" : ""}`;
+      const ok = await store
+        .crearTarea({
+          id,
+          de: emisor.id,
+          para: g.para,
+          tarea,
+          destino: "recordatorio",
+          creada: new Date().toISOString(),
+          estado: "pendiente",
+          canal: "v1",
+        })
+        .catch(() => false);
+      if (ok) enviados += 1;
+    }
+    auditar({
+      tipo: "enviada",
+      objetivo: "recordatorio",
+      extra: { horas, enviados },
+    });
+    return context.json(
+      {
+        horas,
+        grupos: grupos.length,
+        enviados,
+        detalle: grupos.map((g) => ({ agente: g.nombre, pendientes: g.total })),
+      },
+      200,
+    );
   });
 
   // Telaraña: solo metadatos (nombres, estados, tiempos). Sin contenido de tareas.
