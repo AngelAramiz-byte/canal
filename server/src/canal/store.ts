@@ -364,6 +364,7 @@ export class ArchivoStore implements CanalStore {
       const doc = leerJson(join(this.dir, f));
       if (!doc || typeof doc.creada !== "string" || doc.creada >= corte)
         continue;
+      if (doc.destino === "recordatorio") continue;
       const para = typeof doc.para === "string" ? doc.para : "?";
       (por[para] ??= []).push(doc.id);
     }
@@ -604,6 +605,7 @@ export class SupaStore implements CanalStore {
         count(*)::int as total, (array_agg(t.id order by t.creada asc))[1:20] as ids
       from canal_tareas t left join canal_agentes a on a.id = t.para
       where t.estado = 'pendiente' and t.creada < ${corte}
+        and (t.destino is null or t.destino <> 'recordatorio')
       group by t.para, a.nombre order by total desc limit 50`) as unknown as {
         para: string;
         nombre: string;
