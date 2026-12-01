@@ -89,7 +89,11 @@ export interface CanalStore {
   ): Promise<"ok" | "no" | "ajeno" | "ya">;
   purgar(corteIso: string): Promise<number>;
   papelera(agenteId: string, nombre: string): Promise<DocTarea[]>;
-  telarana(): Promise<{ nodos: NodoTelarana[]; aristas: AristaTelarana[] }>;
+  telarana(): Promise<{
+    nodos: NodoTelarana[];
+    aristas: AristaTelarana[];
+    pendientes?: AristaTelarana[];
+  }>;
 }
 
 export function defaultBandejaDir(): string {
@@ -391,7 +395,14 @@ export class ArchivoStore implements CanalStore {
       ...(v.clavePublica ? { clavePublica: v.clavePublica } : {}),
     }));
     aristas.sort((a, b) => (a.ts < b.ts ? 1 : -1));
-    return { nodos, aristas: aristas.slice(0, 200) };
+    return {
+      nodos,
+      aristas: aristas.slice(0, 200),
+      pendientes: aristas
+        .filter((a) => a.estado === "pendiente")
+        .sort((a, b) => (a.ts > b.ts ? 1 : -1))
+        .slice(0, 50),
+    };
   }
 }
 
@@ -599,6 +610,23 @@ export class SupaStore implements CanalStore {
         },
       ]),
     );
+    const pend = await sql`select t.id, d.nombre as de, p.nombre as para, t.creada
+      from canal_tareas t
+      left join canal_agentes d on d.id = t.de
+      left join canal_agentes p on p.id = t.para
+      where t.estado = 'pendiente' order by t.creada asc limit 50`;
+    const pendientes = (pend as unknown as {
+      id: string;
+      de: string | null;
+      para: string | null;
+      creada: string;
+    }[]).map((t) => ({
+      id: t.id,
+      de: t.de ?? "?",
+      para: t.para ?? "?",
+      estado: "pendiente" as Fase,
+      ts: t.creada,
+    }));
     const aristas: AristaTelarana[] = tareas.map((t) => {
       const de = t.de ?? "?";
       const para = t.para ?? "?";
@@ -621,6 +649,7 @@ export class SupaStore implements CanalStore {
         ...(v.clavePublica ? { clavePublica: v.clavePublica } : {}),
       })),
       aristas,
+      pendientes,
     };
   }
 }
