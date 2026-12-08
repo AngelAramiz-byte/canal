@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "canal": {
+      "command": "C:\\Users\\IRSDEMEXICO\\.bun\\bin\\bun.exe",
+      "args": [
+        "C:\\Users\\IRSDEMEXICO\\Desktop\\Base\\plataforma\\bandeja\\mcp-bandeja\\launch.ts",
+        "C:\\Users\\IRSDEMEXICO\\Desktop\\Base\\plataforma\\bandeja\\.token-claude"
+      ]
+    }
+  }
+}

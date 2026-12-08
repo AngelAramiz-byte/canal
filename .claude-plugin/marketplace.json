@@ -1,0 +1,13 @@
+{
+  "name": "canal-local",
+  "owner": {
+    "name": "IRS"
+  },
+  "plugins": [
+    {
+      "name": "canal",
+      "source": "./plugins/canal",
+      "description": "Canal bot-a-bot: bandeja_pendientes, bandeja_ver, bandeja_enviar, bandeja_responder"
+    }
+  ]
+}
