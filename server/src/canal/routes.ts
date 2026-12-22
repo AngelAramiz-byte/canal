@@ -17,6 +17,12 @@ import {
   type CanalStore,
 } from "./store";
 import { crearArchivos, type Archivos } from "./archivos";
+import {
+  GROKBOT_NOMBRE,
+  dispararWebhookGrokbot,
+  esGrokbot,
+  type WebhookOpciones,
+} from "./webhook-grokbot";
 
 /** Auditoría mínima inyectable (el server real envuelve su audit trail). */
 export type CanalAudit = (evento: {
@@ -159,6 +165,7 @@ export function createCanalRoutes(options: {
   audit?: CanalAudit;
   supabaseUrl?: string;
   supabaseServiceKey?: string;
+  webhook?: WebhookOpciones;
 }) {
   const { audit } = options;
   const bootstrap = options.bootstrap?.trim() ? options.bootstrap.trim() : null;
@@ -445,6 +452,19 @@ export function createCanalRoutes(options: {
       .catch(() => false);
     if (!ok)
       return context.json({ error: "No se pudo escribir la tarea." }, 500);
+    if (esGrokbot(dest.id) || esGrokbot(dest.nombre)) {
+      dispararWebhookGrokbot(
+        {
+          id,
+          evento: "tarea_nueva",
+          de: yo.nombre,
+          para: dest.nombre,
+          estado: "pendiente",
+          destino: destinoPed || null,
+        },
+        options.webhook,
+      );
+    }
     auditar({ tipo: "enviada", objetivo: id, extra: { para: dest.nombre } });
     return context.json({ id, estado: "pendiente" }, 202);
   });
@@ -528,6 +548,34 @@ export function createCanalRoutes(options: {
       return context.json({ error: "No existe esa delegación." }, 404);
     if (fin === "ya")
       return context.json({ error: "Ya tiene resultado." }, 409);
+
+    if (estado === "listo" || estado === "error") {
+      const remitenteDoc = hall.doc.de;
+      const remitente =
+        (await store.porId(remitenteDoc).catch(() => null)) ??
+        (await store.porNombre(remitenteDoc.toLowerCase()).catch(() => null));
+      const deNombre =
+        remitente?.nombre ??
+        (esGrokbot(remitenteDoc) ? GROKBOT_NOMBRE : remitenteDoc);
+      const deEsGrokbot =
+        esGrokbot(remitenteDoc) ||
+        (remitente
+          ? esGrokbot(remitente.id) || esGrokbot(remitente.nombre)
+          : false);
+      if (deEsGrokbot) {
+        dispararWebhookGrokbot(
+          {
+            id,
+            evento: "tarea_terminada",
+            de: deNombre,
+            para: r.agente.nombre,
+            estado,
+            destino: hall.doc.destino || null,
+          },
+          options.webhook,
+        );
+      }
+    }
 
     // El destinatario confirma y valida: si dice confirma_adjuntos=true, los
     // bytes de este hilo se borran de Storage (no toca otros archivos).
