@@ -18,6 +18,18 @@ import {
 } from "./store";
 import { crearArchivos, type Archivos } from "./archivos";
 import {
+  VENTANA_FIRMA_MS,
+  canonResultado,
+  canonTarea,
+  extPermitida,
+  firmaVigente,
+  parseExt,
+  parseFirmaObjeto,
+  verificarFirma,
+  type ExtensionesConfig,
+  type FirmaVerificada,
+} from "./extensiones";
+import {
   GROKBOT_NOMBRE,
   dispararWebhookGrokbot,
   esGrokbot,
@@ -166,6 +178,7 @@ export function createCanalRoutes(options: {
   supabaseUrl?: string;
   supabaseServiceKey?: string;
   webhook?: WebhookOpciones;
+  extensiones?: ExtensionesConfig;
 }) {
   const { audit } = options;
   const bootstrap = options.bootstrap?.trim() ? options.bootstrap.trim() : null;
@@ -187,6 +200,21 @@ export function createCanalRoutes(options: {
   const limiteRegistro = crearLimite(5, 60_000);
   const limiteRotar = crearLimite(3, 60_000);
   const limiteApi = crearLimite(240, 60_000);
+  const extensiones = options.extensiones;
+  const nonces = new Map<string, number>();
+  const nonceUsado = (clave: string, ahora = Date.now()) => {
+    const exp = nonces.get(clave);
+    if (exp && exp > ahora) return true;
+    if (exp) nonces.delete(clave);
+    return false;
+  };
+  const guardarNonce = (clave: string, expira: number) => {
+    if (nonces.size > 500) {
+      const ahora = Date.now();
+      for (const [k, v] of nonces) if (v <= ahora) nonces.delete(k);
+    }
+    nonces.set(clave, expira);
+  };
   const routes = new Hono();
 
   const auditar: CanalAudit = (evento) => {
@@ -387,6 +415,8 @@ export function createCanalRoutes(options: {
       sesion?: unknown;
       destino?: unknown;
       adjuntos?: unknown;
+      ext?: unknown;
+      firma?: unknown;
     } | null;
     const paraRaw = typeof body?.para === "string" ? body.para.trim() : "";
     const tarea = typeof body?.tarea === "string" ? body.tarea.trim() : "";
@@ -433,6 +463,44 @@ export function createCanalRoutes(options: {
         { error: "adjuntos debe ser una lista de ids de archivo (uuid)." },
         400,
       );
+    let extNorm: string | null = null;
+    let firmaVerificada: FirmaVerificada | null = null;
+    if (extensiones) {
+      const pe = parseExt(body?.ext);
+      if ("error" in pe) return context.json({ error: pe.error }, 400);
+      extNorm = pe.valor;
+      if (!extPermitida(extensiones, dest, extNorm))
+        return context.json(
+          { error: "ext no registrada para el destinatario." },
+          400,
+        );
+      const pf = parseFirmaObjeto(body?.firma);
+      if ("error" in pf) return context.json({ error: pf.error }, 400);
+      const firma = pf.firma;
+      if (!firmaVigente(firma))
+        return context.json(
+          { error: "firma vencida (ts fuera de ventana)." },
+          400,
+        );
+      const canon = canonTarea({
+        de: yo.nombre,
+        firma,
+        para: paraRaw,
+        destino: destinoPed || null,
+        ext: extNorm,
+        dir: dirPed || null,
+        sesion: sesionPed || null,
+        adjuntos,
+        tarea,
+      });
+      const vf = verificarFirma(extensiones, yo, firma, canon);
+      if (!vf.ok) return context.json({ error: vf.error }, 403);
+      const nk = `${yo.id}:${firma.agente}:${firma.nonce}`;
+      if (nonceUsado(nk))
+        return context.json({ error: "firma repetida (nonce)." }, 409);
+      guardarNonce(nk, Date.parse(firma.ts) + VENTANA_FIRMA_MS);
+      firmaVerificada = { ...firma, verificado: true };
+    }
     const id = `c-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(16)}`;
     const creada = new Date().toISOString();
     const ok = await store
@@ -445,6 +513,8 @@ export function createCanalRoutes(options: {
         ...(sesionPed ? { sesion: sesionPed } : {}),
         ...(destinoPed ? { destino: destinoPed } : {}),
         ...(adjuntos.length ? { adjuntos } : {}),
+        ...(extNorm ? { ext: extNorm } : {}),
+        ...(firmaVerificada ? { firma: firmaVerificada } : {}),
         creada,
         estado: "pendiente",
         canal: "v1",
@@ -461,6 +531,8 @@ export function createCanalRoutes(options: {
           para: dest.nombre,
           estado: "pendiente",
           destino: destinoPed || null,
+          ...(extNorm ? { ext: extNorm } : {}),
+          ...(firmaVerificada ? { firma: firmaVerificada.agente } : {}),
         },
         options.webhook,
       );
@@ -488,6 +560,8 @@ export function createCanalRoutes(options: {
         estado: t.estado,
         creada: t.creada,
         tarea: (t.tarea ?? "").slice(0, 2000),
+        ...(t.ext ? { ext: t.ext } : {}),
+        ...(t.firma ? { firma: t.firma } : {}),
         ...(t.estado === "listo" || t.estado === "error"
           ? {
               resumen: t.resumen ?? "",
@@ -530,6 +604,7 @@ export function createCanalRoutes(options: {
       resumen?: unknown;
       sesion?: unknown;
       confirma_adjuntos?: unknown;
+      firma?: unknown;
     } | null;
     const estado = body?.estado === "error" ? "error" : "listo";
     const resumen =
@@ -541,8 +616,41 @@ export function createCanalRoutes(options: {
       /^ses_[A-Za-z0-9]+$/.test(body.sesion.trim())
         ? body.sesion.trim()
         : null;
+    let firmaResultado: FirmaVerificada | null = null;
+    if (extensiones) {
+      const pf = parseFirmaObjeto(body?.firma);
+      if ("error" in pf) return context.json({ error: pf.error }, 400);
+      const firma = pf.firma;
+      if (!firmaVigente(firma))
+        return context.json(
+          { error: "firma vencida (ts fuera de ventana)." },
+          400,
+        );
+      const canon = canonResultado({
+        de: r.agente.nombre,
+        firma,
+        id,
+        estado,
+        resumen,
+        sesion,
+        confirmaAdjuntos: body?.confirma_adjuntos === true,
+      });
+      const vf = verificarFirma(extensiones, r.agente, firma, canon);
+      if (!vf.ok) return context.json({ error: vf.error }, 403);
+      const nk = `${r.agente.id}:${firma.agente}:${firma.nonce}`;
+      if (nonceUsado(nk))
+        return context.json({ error: "firma repetida (nonce)." }, 409);
+      guardarNonce(nk, Date.parse(firma.ts) + VENTANA_FIRMA_MS);
+      firmaResultado = { ...firma, verificado: true };
+    }
     const fin = await store
-      .cerrarTarea(id, { estado, resumen, sesion, por: r.agente.id })
+      .cerrarTarea(id, {
+        estado,
+        resumen,
+        sesion,
+        por: r.agente.id,
+        ...(firmaResultado ? { firmaResultado } : {}),
+      })
       .catch(() => "no" as const);
     if (fin === "no")
       return context.json({ error: "No existe esa delegación." }, 404);
@@ -571,6 +679,8 @@ export function createCanalRoutes(options: {
             para: r.agente.nombre,
             estado,
             destino: hall.doc.destino || null,
+            ...(hall.doc.ext ? { ext: hall.doc.ext } : {}),
+            ...(hall.doc.firma ? { firma: hall.doc.firma.agente } : {}),
           },
           options.webhook,
         );

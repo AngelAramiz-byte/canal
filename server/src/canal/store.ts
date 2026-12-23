@@ -9,6 +9,7 @@ import {
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
+import type { FirmaVerificada } from "./extensiones";
 
 /**
  * PadrÃƒÂ³n + bandeja del canal. Dos motores, misma forma:
@@ -40,6 +41,9 @@ export type DocTarea = {
   dir?: string;
   sesion?: string;
   destino?: string;
+  ext?: string;
+  firma?: FirmaVerificada;
+  firmaResultado?: FirmaVerificada;
   adjuntos?: string[];
   creada: string;
   estado: string;
@@ -80,6 +84,7 @@ export interface CanalStore {
       resumen: string;
       sesion: string | null;
       por: string;
+      firmaResultado?: FirmaVerificada | null;
     },
   ): Promise<"ok" | "ya" | "no">;
   archivarTarea(
@@ -225,13 +230,14 @@ export class ArchivoStore implements CanalStore {
       resumen: string;
       sesion: string | null;
       por: string;
+      firmaResultado?: FirmaVerificada | null;
     },
   ) {
     const p = this.paths(id);
     if (existsSync(p.res)) return "ya" as const;
     const base = leerJson(p.tarea) ?? leerJson(p.proc);
     if (!base) return "no" as const;
-    const prev = base as { destino?: unknown; de?: unknown; para?: unknown };
+    const prev = base as DocTarea;
     writeFileSync(
       p.res,
       JSON.stringify(
@@ -246,6 +252,11 @@ export class ArchivoStore implements CanalStore {
           ...(typeof prev.destino === "string" && prev.destino
             ? { destino: prev.destino }
             : {}),
+          ...(typeof prev.ext === "string" && prev.ext
+            ? { ext: prev.ext }
+            : {}),
+          ...(prev.firma ? { firma: prev.firma } : {}),
+          ...(res.firmaResultado ? { firmaResultado: res.firmaResultado } : {}),
           terminada: new Date().toISOString(),
           canal: "v1",
         },
@@ -493,10 +504,12 @@ export class SupaStore implements CanalStore {
   async crearTarea(doc: DocTarea) {
     const sql = this.con();
     try {
-      await sql`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, estado, creada)
+      await sql`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, ext, firma, estado, creada)
         values (${doc.id}, ${doc.de}, ${doc.para}, ${doc.tarea},
           ${doc.dir ?? null}, ${doc.sesion ?? null}, ${doc.destino ?? null},
           ${doc.adjuntos?.length ? JSON.stringify(doc.adjuntos) : null}::jsonb,
+          ${doc.ext ?? null},
+          ${doc.firma ? JSON.stringify(doc.firma) : null}::jsonb,
           'pendiente', ${doc.creada})`;
       return true;
     } catch (e) {
@@ -509,7 +522,9 @@ export class SupaStore implements CanalStore {
     const sql = this.con();
     const rows =
       await sql`select id, de, para, tarea, dir, sesion, destino, estado,
-        resumen, por, creada, terminada, adjuntos, null as papelera from canal_tareas where id = ${id} limit 1`;
+        resumen, por, creada, terminada, adjuntos, ext, firma,
+        firma_resultado as "firmaResultado", null as papelera
+        from canal_tareas where id = ${id} limit 1`;
     let r = rows[0] as unknown as
       | (DocTarea & { papelera?: unknown })
       | undefined;
@@ -517,7 +532,9 @@ export class SupaStore implements CanalStore {
       return { doc: { ...r, canal: "v1" as const }, fase: r.estado as Fase };
     const pr =
       await sql`select id, de, para, tarea, dir, sesion, destino, estado,
-        resumen, por, creada, terminada, papelera from canal_papelera where id = ${id} limit 1`;
+        resumen, por, creada, terminada, ext, firma,
+        firma_resultado as "firmaResultado", papelera
+        from canal_papelera where id = ${id} limit 1`;
     r = pr[0] as unknown as (DocTarea & { papelera?: unknown }) | undefined;
     if (!r) return null;
     return { doc: { ...r, canal: "v1" as const }, fase: "papelera" as Fase };
@@ -526,7 +543,8 @@ export class SupaStore implements CanalStore {
     const sql = this.con();
     const rows =
       await sql`select id, de, para, tarea, dir, sesion, destino, estado,
-        resumen, por, creada, terminada, adjuntos from canal_tareas
+        resumen, por, creada, terminada, adjuntos, ext, firma,
+        firma_resultado as "firmaResultado" from canal_tareas
       where para = ${agenteId} or para::text = ${nombre}
       order by creada desc limit 50`;
     return (rows as unknown as DocTarea[]).map((r) => ({
@@ -541,6 +559,7 @@ export class SupaStore implements CanalStore {
       resumen: string;
       sesion: string | null;
       por: string;
+      firmaResultado?: FirmaVerificada | null;
     },
   ) {
     const sql = this.con();
@@ -550,13 +569,16 @@ export class SupaStore implements CanalStore {
     if ((actual[0] as { estado: string }).estado !== "pendiente")
       return "ya" as const;
     await sql`update canal_tareas set estado = ${res.estado}, resumen = ${res.resumen},
-        sesion = ${res.sesion}, por = ${res.por}, terminada = now() where id = ${id}`;
+        sesion = ${res.sesion}, por = ${res.por}, terminada = now(),
+        firma_resultado = ${res.firmaResultado ? JSON.stringify(res.firmaResultado) : null}::jsonb
+        where id = ${id}`;
     return "ok" as const;
   }
   async archivarTarea(id: string, por: string, motivo: string | null) {
     const sql = this.con();
     const rows =
-      await sql`select id, de, para, tarea, dir, sesion, destino, estado, resumen, por, creada, terminada
+      await sql`select id, de, para, tarea, dir, sesion, destino, estado, resumen, por, creada, terminada,
+        ext, firma, firma_resultado as "firmaResultado"
         from canal_tareas where id = ${id} limit 1`;
     const t = rows[0] as unknown as DocTarea | undefined;
     if (!t) {
@@ -566,9 +588,12 @@ export class SupaStore implements CanalStore {
       return "no" as const;
     }
     await sql.begin(async (tx) => {
-      await tx`insert into canal_papelera (id, de, para, tarea, dir, sesion, destino, estado, resumen, por, creada, terminada, archivada_por, motivo)
+      await tx`insert into canal_papelera (id, de, para, tarea, dir, sesion, destino, estado, resumen, por, creada, terminada, ext, firma, firma_resultado, archivada_por, motivo)
         values (${t.id}, ${t.de}, ${t.para}, ${t.tarea}, ${t.dir ?? null}, ${t.sesion ?? null}, ${t.destino ?? null},
-          ${t.estado}, ${t.resumen ?? null}, ${t.por ?? null}, ${t.creada}, ${t.terminada ?? null}, ${por}, ${motivo})`;
+          ${t.estado}, ${t.resumen ?? null}, ${t.por ?? null}, ${t.creada}, ${t.terminada ?? null},
+          ${t.ext ?? null}, ${t.firma ? JSON.stringify(t.firma) : null}::jsonb,
+          ${t.firmaResultado ? JSON.stringify(t.firmaResultado) : null}::jsonb,
+          ${por}, ${motivo})`;
       await tx`delete from canal_tareas where id = ${id}`;
     });
     return "ok" as const;
