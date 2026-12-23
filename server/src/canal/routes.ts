@@ -17,6 +17,7 @@ import {
   type CanalStore,
 } from "./store";
 import { crearArchivos, type Archivos } from "./archivos";
+import { montarMcp } from "./mcp";
 import {
   GROKBOT_NOMBRE,
   dispararWebhookGrokbot,
@@ -874,5 +875,6 @@ export function createCanalRoutes(options: {
 
   routes.get("/telarana", (context) => context.html(TELARANA_HTML));
 
+  montarMcp(routes, { agenteDe });
   return routes;
 }

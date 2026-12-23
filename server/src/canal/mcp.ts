@@ -1,0 +1,282 @@
+import { Hono } from "hono";
+import { extraerBearer } from "./auth";
+import type { Agente } from "./store";
+
+type AuthResult = { agente: Agente } | { res: Response };
+
+const TOOLS = [
+  {
+    name: "bandeja_pendientes",
+    description:
+      "Lista mis tareas del canal (rol del token del conector): pendientes, en proceso y últimos resultados.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bandeja_ver",
+    description:
+      "Muestra un hilo completo (tarea, en proceso o resultado). Solo si soy parte; si no, 404.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Id de la tarea (c-...)" },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bandeja_enviar",
+    description:
+      "Envía una tarea a otro rol del canal. Para trabajo real usa destino procesar-<rol>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        para: { type: "string", description: "Rol destino registrado" },
+        tarea: { type: "string", description: "Encargo en texto plano" },
+        dir: { type: "string", description: "Carpeta opcional" },
+        sesion: { type: "string", description: "ses_* a continuar (opcional)" },
+        destino: {
+          type: "string",
+          description: "Destino/sesión; para trabajo procesar-<rol>",
+        },
+      },
+      required: ["para", "tarea"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "bandeja_responder",
+    description:
+      "Cierra una tarea que va para mí con estado listo o error y resumen. Falla si ya está cerrada o no es para mí.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        estado: { type: "string", enum: ["listo", "error"] },
+        resumen: { type: "string" },
+        sesion: { type: "string", description: "Mi ses_* (opcional)" },
+      },
+      required: ["id", "resumen"],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+type JsonRpc = Record<string, unknown>;
+
+function rpcError(id: unknown, code: number, message: string): JsonRpc {
+  return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
+}
+
+function texto(valor: unknown, max = 8000): string {
+  return typeof valor === "string" ? valor.slice(0, max) : "";
+}
+
+function toolResult(body: unknown, isError = false): JsonRpc {
+  return {
+    content: [{ type: "text", text: JSON.stringify(body ?? null) }],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+/** Monta `/mcp` (Streamable HTTP, stateless) con API key Bearer del rol. */
+export function montarMcp(
+  routes: Hono,
+  deps: { agenteDe: (request: Request) => Promise<AuthResult> },
+): void {
+  const api = async (
+    authHeader: string,
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<{ ok: boolean; status: number; body: unknown }> => {
+    const res = await routes.request("http://mcp.local" + path, {
+      method,
+      headers: {
+        authorization: authHeader,
+        "content-type": "application/json",
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const textoResp = await res.text();
+    let parsed: unknown = textoResp;
+    try {
+      parsed = textoResp ? JSON.parse(textoResp) : null;
+    } catch {}
+    return { ok: res.ok, status: res.status, body: parsed };
+  };
+
+  const llamarTool = async (
+    nombre: unknown,
+    argsRaw: unknown,
+    authHeader: string,
+  ): Promise<JsonRpc> => {
+    const args =
+      argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw)
+        ? (argsRaw as Record<string, unknown>)
+        : {};
+    const n = typeof nombre === "string" ? nombre : "";
+    if (n === "bandeja_pendientes") {
+      const r = await api(authHeader, "GET", "/api/canal/bandeja/mias");
+      return toolResult(r.body, !r.ok);
+    }
+    if (n === "bandeja_ver") {
+      const id = texto(args.id, 120).trim();
+      if (!id) return toolResult({ error: "id requerido" }, true);
+      const r = await api(
+        authHeader,
+        "GET",
+        `/api/canal/tareas/${encodeURIComponent(id)}`,
+      );
+      return toolResult(r.body, !r.ok);
+    }
+    if (n === "bandeja_enviar") {
+      const body: Record<string, string> = {};
+      for (const k of ["para", "tarea", "dir", "sesion", "destino"]) {
+        if (typeof args[k] === "string" && args[k].trim())
+          body[k] = args[k].trim();
+      }
+      if (!body.para || !body.tarea)
+        return toolResult({ error: "para y tarea requeridos" }, true);
+      const r = await api(authHeader, "POST", "/api/canal/tareas", body);
+      return toolResult(r.body, !r.ok);
+    }
+    if (n === "bandeja_responder") {
+      const id = texto(args.id, 120).trim();
+      const resumen = texto(args.resumen, 8000);
+      if (!id || !resumen)
+        return toolResult({ error: "id y resumen requeridos" }, true);
+      const body: Record<string, unknown> = { resumen };
+      if (args.estado === "error" || args.estado === "listo")
+        body.estado = args.estado;
+      if (typeof args.sesion === "string" && args.sesion.trim())
+        body.sesion = args.sesion.trim();
+      const r = await api(
+        authHeader,
+        "POST",
+        `/api/canal/tareas/${encodeURIComponent(id)}/resultado`,
+        body,
+      );
+      return toolResult(r.body, !r.ok);
+    }
+    return toolResult({ error: `tool desconocida: ${n}` }, true);
+  };
+
+  const procesar = async (
+    msg: JsonRpc,
+    authHeader: string,
+  ): Promise<{ notif: true } | { notif: false; respuesta: JsonRpc }> => {
+    const method = typeof msg.method === "string" ? msg.method : "";
+    const id = msg.id;
+    const params =
+      msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)
+        ? (msg.params as Record<string, unknown>)
+        : {};
+    if (msg.id === undefined) {
+      // notifications/initialized y otras notificaciones
+      return { notif: true };
+    }
+    if (method === "initialize") {
+      return {
+        notif: false,
+        respuesta: {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion:
+              typeof params.protocolVersion === "string"
+                ? params.protocolVersion
+                : "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "canal", version: "1.0.0" },
+            instructions:
+              "Canal bot-a-bot. Usa bandeja_pendientes/bandeja_ver para leer, bandeja_responder para cerrar y bandeja_enviar para delegar.",
+          },
+        },
+      };
+    }
+    if (method === "ping") {
+      return { notif: false, respuesta: { jsonrpc: "2.0", id, result: {} } };
+    }
+    if (method === "tools/list") {
+      return {
+        notif: false,
+        respuesta: { jsonrpc: "2.0", id, result: { tools: TOOLS } },
+      };
+    }
+    if (method === "tools/call") {
+      const result = await llamarTool(
+        params.name,
+        params.arguments,
+        authHeader,
+      );
+      return {
+        notif: false,
+        respuesta: { jsonrpc: "2.0", id, result },
+      };
+    }
+    return {
+      notif: false,
+      respuesta: rpcError(id, -32601, "Method not found"),
+    };
+  };
+
+  routes.post("/mcp", async (context) => {
+    const auth = await deps.agenteDe(context.req.raw);
+    if ("res" in auth) {
+      if (auth.res.status === 401) {
+        const headers = new Headers(auth.res.headers);
+        headers.set("WWW-Authenticate", 'Bearer realm="canal-mcp"');
+        return new Response(auth.res.body, { status: 401, headers });
+      }
+      return auth.res;
+    }
+    const authHeader = `Bearer ${extraerBearer(context.req.raw) ?? ""}`;
+    const raw = await context.req.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return context.json(
+        rpcError(null, -32700, "Parse error") as unknown as Record<
+          string,
+          unknown
+        >,
+      );
+    }
+    if (Array.isArray(parsed)) {
+      const salidas: JsonRpc[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        const r = await procesar(item as JsonRpc, authHeader);
+        if (!r.notif) salidas.push(r.respuesta);
+      }
+      if (!salidas.length) return new Response(null, { status: 202 });
+      return context.json(salidas as unknown as Record<string, unknown>);
+    }
+    if (!parsed || typeof parsed !== "object") {
+      return context.json(
+        rpcError(null, -32600, "Invalid Request") as unknown as Record<
+          string,
+          unknown
+        >,
+      );
+    }
+    const r = await procesar(parsed as JsonRpc, authHeader);
+    if (r.notif) return new Response(null, { status: 202 });
+    return context.json(r.respuesta as unknown as Record<string, unknown>);
+  });
+
+  routes.get(
+    "/mcp",
+    () =>
+      new Response("Method Not Allowed", {
+        status: 405,
+        headers: { Allow: "POST" },
+      }),
+  );
+}
