@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { createCanalRoutes } from "./routes";
 import { cargarSecretos } from "./infisical";
+import { cargarExtensionesEnv } from "./extensiones";
 
 /**
  * Entrada del servicio slim (Render free): solo el canal bot-a-bot.
@@ -21,6 +22,7 @@ const supabaseServiceKey = (
 ).trim();
 
 const app = new Hono();
+const extensiones = cargarExtensionesEnv(process.env);
 app.get("/", (context) => context.redirect("/telarana"));
 app.get("/health", (context) =>
   context.json({ status: "ok", servicio: "canal" }),
@@ -32,6 +34,7 @@ app.route(
     databaseUrl: sec.databaseUrl,
     supabaseUrl,
     supabaseServiceKey,
+    ...(extensiones ? { extensiones } : {}),
   }),
 );
 
