@@ -51,8 +51,7 @@ export type CanalAudit = (evento: {
  * (`CANAL_BOOTSTRAP`, en Render env + KeePass, nunca en chat/código) y recibe
  * `uuid + token`. Todo lo demás usa `Authorization: Bearer cb_...`; el `de`
  * siempre es el dueño del token (no se acepta suplantar).
- * Sin correo, sin UI operativa: curl + polling. La única página es la telaraña
- * de observación (`GET /telarana`, solo metadatos, sin contenido de tareas).
+ * Sin correo, sin UI operativa: curl + polling.
  */
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -64,112 +63,6 @@ function ipDe(context: { req: { header: (n: string) => string | undefined } }) {
     .trim()
     .slice(0, 64);
 }
-
-const COLORES: Record<string, string> = {
-  pendiente: "#f5a623",
-  en_proceso: "#4aa8ff",
-  listo: "#3ddc84",
-  error: "#ff5c5c",
-};
-
-const TELARANA_HTML = [
-  "<!doctype html><html lang='es'><head><meta charset='utf-8'>",
-  "<meta name='viewport' content='width=device-width,initial-scale=1'>",
-  "<title>Telara&ntilde;a del canal</title>",
-  "<style>",
-  "html,body{margin:0;height:100%;background:#0b0e14;color:#dfe6f3;font-family:system-ui,sans-serif}",
-  "body{display:grid;grid-template-columns:320px 1fr;grid-template-rows:auto 1fr auto}",
-  "header{grid-column:1/3;padding:10px 16px;border-bottom:1px solid #1e2635;font-size:14px}",
-  "#ley{grid-column:1/3;padding:6px 16px;font-size:12px;color:#9aa7bd;border-bottom:1px solid #162031}",
-  "aside{border-right:1px solid #1e2635;overflow:auto;padding:10px 12px}",
-  "aside h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#9aa7bd;margin:8px 0 6px}",
-  "table{width:100%;border-collapse:collapse;font-size:12px}",
-  "td{padding:5px 2px;border-bottom:1px solid #162031;vertical-align:top}",
-  "td.r{text-align:right;color:#7f8da3;white-space:nowrap}",
-  "tr{cursor:pointer}tr.sel td{background:#152741}",
-  "path{cursor:pointer}",
-  "#barra{display:flex;gap:6px;margin:2px 0 8px}",
-  "#q{flex:1;min-width:0;background:#0f1520;border:1px solid #26324a;color:#dfe6f3;border-radius:6px;padding:6px 8px;font-size:12px}",
-  "#rec{background:#1d2b44;border:1px solid #33507d;color:#cfe0ff;border-radius:6px;padding:6px 8px;font-size:11px;cursor:pointer}",
-  "#rec:hover{background:#24385a}",
-  "#msg{font-size:11px;color:#8fa3c0;margin-bottom:6px;min-height:14px}",
-  ".dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}",
-  ".ag{color:#cfe0ff}#ar{color:#7f8da3}",
-  "svg{display:block;width:100%;height:100%}",
-  "#pie{grid-column:1/3;padding:6px 16px;font-size:12px;color:#9aa7bd;border-top:1px solid #1e2635}",
-  "</style></head><body>",
-  "<header><b>Telara&ntilde;a del canal bot-a-bot</b> &middot; <span id='res'>…</span></header>",
-  "<div id='ley'>pendiente &#9679; en proceso &#9679; listo &#9679; error &#9679; · flechas = de → para · auto-refresca 5 s · solo metadatos</div>",
-  "<aside><div id='barra'><input id='q' placeholder='Filtrar agente o id…' autocomplete='off'>",
-  "<button id='rec' title='Avisar a cada agente de sus pendientes con más de 24 h'>Recordar +24 h</button></div>",
-  "<div id='msg'></div>",
-  "<h2>Pendientes</h2><table id='pend'><tbody></tbody></table>",
-  "<h2>Últimas interacciones</h2><table id='tabla'><tbody></tbody></table></aside>",
-  "<svg id='red' viewBox='0 0 760 620'></svg>",
-  "<div id='pie'>—</div>",
-  "<script>",
-  "var COL={pendiente:'#f5a623',en_proceso:'#4aa8ff',listo:'#3ddc84',error:'#ff5c5c'};",
-  "var NS='http://www.w3.org/2000/svg';",
-  "var AR={},ULT=[];",
-  "function seleccionar(id){",
-  "var trs=document.querySelectorAll('tr[data-id]');",
-  "for(var i=0;i<trs.length;i++)trs[i].classList.remove('sel');",
-  "var tr=document.querySelector('tr[data-id=\"'+id+'\"]');",
-  "if(!tr&&AR[id]){var t=document.querySelector('#tabla tbody');tr=fila(AR[id]);t.insertBefore(tr,t.firstChild);}",
-  "if(tr){tr.classList.add('sel');tr.scrollIntoView({block:'center'});}",
-  "var ps=document.querySelectorAll('path[data-id]');",
-  "for(var j=0;j<ps.length;j++){ps[j].setAttribute('opacity',ps[j].getAttribute('data-id')===id?'1':'0.25');ps[j].setAttribute('stroke-width',ps[j].getAttribute('data-id')===id?'3':'1.8');}}",
-  "function el(n,at){var e=document.createElementNS(NS,n);for(var k in at)e.setAttribute(k,at[k]);return e;}",
-  "function defs(){var d=el('defs',{});Object.keys(COL).forEach(function(k){",
-  "var m=el('marker',{id:'m-'+k,viewBox:'0 0 10 10',refX:'9',refY:'5',markerWidth:'6',markerHeight:'6',orient:'auto-start-reverse'});",
-  "m.appendChild(el('path',{d:'M0 0 L10 5 L0 10 z',fill:COL[k]}));d.appendChild(m);});return d;}",
-  "function hora(ts){if(!ts)return '';var d=new Date(ts);return isNaN(d)?'':d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}",
-  "function dibujar(d){",
-  "var svg=document.getElementById('red');svg.innerHTML='';svg.appendChild(defs());",
-  "AR={};ULT=d.aristas.concat(d.pendientes||[]);ULT.forEach(function(a){AR[a.id]=a;});",
-  "var cx=380,cy=310,R=225,n=d.nodos.length||1;var pos={};",
-  "d.nodos.forEach(function(nd,i){var a=-Math.PI/2+i*2*Math.PI/n;pos[nd.nombre]={x:cx+R*Math.cos(a),y:cy+R*Math.sin(a)};});",
-  "var grado={};d.aristas.forEach(function(ar){grado[ar.de]=(grado[ar.de]||0)+1;grado[ar.para]=(grado[ar.para]||0)+1;});",
-  "d.aristas.slice(0,60).reverse().forEach(function(ar){",
-  "var p1=pos[ar.de],p2=pos[ar.para];if(!p1||!p2)return;",
-  "var dx=p2.x-p1.x,dy=p2.y-p1.y,L=Math.sqrt(dx*dx+dy*dy)||1;var ux=dx/L,uy=dy/L;",
-  "var x1=p1.x+ux*18,y1=p1.y+uy*18,x2=p2.x-ux*20,y2=p2.y-uy*20;",
-  "var mx=(x1+x2)/2,my=(y1+y2)/2,ox=mx-cx,oy=my-cy,ol=Math.sqrt(ox*ox+oy*oy)||1;",
-  "var qx=mx+ox/ol*45,qy=my+oy/ol*45;",
-  "var c=COL[ar.estado]||'#888';",
-  "var pa=el('path',{d:'M'+x1+' '+y1+' Q'+qx+' '+qy+' '+x2+' '+y2,fill:'none',stroke:c,'stroke-width':'1.8',opacity:'0.8','marker-end':'url(#m-'+(COL[ar.estado]?ar.estado:'listo')+')'});",
-  "pa.setAttribute('data-id',ar.id);",
-  "pa.addEventListener('click',function(){seleccionar(ar.id);});",
-  "pa.appendChild(el('title',{})).textContent=ar.de+' → '+ar.para+' · '+ar.estado;svg.appendChild(pa);});",
-  "d.nodos.forEach(function(nd){var p=pos[nd.nombre];",
-  "var c=el('circle',{cx:p.x,cy:p.y,r:'18',fill:'#141b29',stroke:'#4aa8ff','stroke-width':'2'});",
-  "c.appendChild(el('title',{})).textContent=nd.nombre+(nd.descripcion?' — '+nd.descripcion:'');svg.appendChild(c);",
-  "var t=el('text',{x:p.x,y:p.y+36,'text-anchor':'middle',fill:'#dfe6f3','font-size':'12'});t.textContent=nd.nombre;svg.appendChild(t);",
-  "var g=el('text',{x:p.x,y:p.y-28,'text-anchor':'middle',fill:'#7f8da3','font-size':'10'});g.textContent=(grado[nd.nombre]||0)+' hilos';svg.appendChild(g);});",
-  "var tb=document.querySelector('#tabla tbody');tb.innerHTML='';",
-  "function fila(ar){var tr=document.createElement('tr');tr.setAttribute('data-id',ar.id);",
-  "tr.onclick=function(){seleccionar(ar.id);};",
-  "tr.innerHTML='<td><span class=\"dot\" style=\"background:'+(COL[ar.estado]||'#888')+'\"></span><span class=\"ag\">'+ar.de+'</span> <span class=\"ar\">→</span> <span class=\"ag\">'+ar.para+'</span></td>'",
-  "+'<td class=\"r\">'+ar.estado+'<br>'+hora(ar.ts)+'<br><span style=\"color:#4d5c75\">'+String(ar.id).slice(0,10)+'</span></td>';return tr;}",
-  "d.aristas.slice(0,40).forEach(function(ar){tb.appendChild(fila(ar));});",
-  "var pn=document.querySelector('#pend tbody');pn.innerHTML='';",
-  "(d.pendientes||d.aristas.filter(function(ar){return ar.estado==='pendiente';})).slice(-20).reverse().forEach(function(ar){pn.appendChild(fila(ar));});",
-  "var por={};d.aristas.forEach(function(ar){por[ar.estado]=(por[ar.estado]||0)+1;});",
-  "document.getElementById('res').textContent=d.nodos.length+' agentes · '+d.aristas.length+' hilos · '+(por.pendiente||0)+' pendientes';",
-  "document.getElementById('pie').textContent='Actualizado '+new Date().toLocaleTimeString()+' · '+JSON.stringify(por);}",
-  "async function tic(){try{var r=await fetch('/api/canal/telarana');dibujar(await r.json());aplicarFiltro();}catch(e){}}",
-  "function aplicarFiltro(){var v=(document.getElementById('q').value||'').toLowerCase();",
-  "var trs=document.querySelectorAll('#tabla tbody tr,#pend tbody tr');",
-  "for(var i=0;i<trs.length;i++){trs[i].style.display=(!v||trs[i].textContent.toLowerCase().indexOf(v)>=0)?'':'none';}}",
-  "document.getElementById('q').addEventListener('input',aplicarFiltro);",
-  "document.getElementById('rec').addEventListener('click',async function(){",
-  "var m=document.getElementById('msg');m.textContent='Enviando…';",
-  "try{var r=await fetch('/api/canal/pendientes/recordar',{method:'POST',headers:{'content-type':'application/json'},body:'{\"horas\":24}'});",
-  "var j=await r.json();m.textContent=r.ok?('Recordatorios enviados: '+(j.enviados||0)+' de '+(j.grupos||0)+' grupos'):('Error: '+(j.error||r.status));}",
-  "catch(e){m.textContent='Error de red';}});",
-  "tic();setInterval(tic,5000);",
-  "</script></body></html>",
-].join("\n");
 
 export function createCanalRoutes(options: {
   bootstrap?: string;
@@ -982,8 +875,6 @@ export function createCanalRoutes(options: {
     context.header("cache-control", "no-store");
     return context.json(t);
   });
-
-  routes.get("/telarana", (context) => context.html(TELARANA_HTML));
 
   montarMcp(routes, { agenteDe });
   return routes;
