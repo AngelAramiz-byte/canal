@@ -707,6 +707,7 @@ export function createCanalRoutes(options: {
         asunto: esV2 ? asunto : null,
         prioridad: esV2 ? prioridad : null,
         vence: esV2 ? vence : null,
+        turno: esV2 ? dest.id : null,
       },
       extNorm ?? null,
     );
@@ -723,6 +724,7 @@ export function createCanalRoutes(options: {
             para: dest.nombre,
             estado: "pendiente",
             fase: "pendiente",
+            turno: dest.id,
             destino: destinoPed || null,
             ext: extNorm ?? c.ext ?? null,
             firma: firmaVerificada?.agente ?? null,
@@ -1174,6 +1176,7 @@ export function createCanalRoutes(options: {
       asunto: doc.asunto ?? null,
       prioridad: doc.prioridad ?? null,
       vence: doc.vence ?? null,
+      turno: nuevoTurno,
     };
     if (tipo === "entrega")
       notificarRol(
@@ -1315,6 +1318,7 @@ export function createCanalRoutes(options: {
         asunto: hall.doc.asunto ?? null,
         prioridad: hall.doc.prioridad ?? null,
         vence: hall.doc.vence ?? null,
+        turno: null,
       },
       hall.doc.ext ?? null,
     );
@@ -1395,6 +1399,7 @@ export function createCanalRoutes(options: {
         asunto: hall.doc.asunto ?? null,
         prioridad: hall.doc.prioridad ?? null,
         vence: hall.doc.vence ?? null,
+        turno: hall.doc.para,
       },
       hall.doc.ext ?? null,
     );
@@ -1478,6 +1483,7 @@ export function createCanalRoutes(options: {
         asunto: hall.doc.asunto ?? null,
         prioridad: hall.doc.prioridad ?? null,
         vence: hall.doc.vence ?? null,
+        turno: target.id,
       },
       extNorm,
     );
@@ -1587,6 +1593,7 @@ export function createCanalRoutes(options: {
           asunto: hall.doc.asunto ?? null,
           prioridad: hall.doc.prioridad ?? null,
           vence: hall.doc.vence ?? null,
+          turno: hall.doc.turno ?? null,
         },
         n.ext ?? null,
       );
@@ -1682,6 +1689,7 @@ export function createCanalRoutes(options: {
         para: paraNombre,
         estado: faseDeDoc(hall.doc),
         fase: faseDeDoc(hall.doc),
+        turno: hall.doc.turno ?? null,
         destino: hall.doc.destino ?? null,
         ext: hall.doc.ext ?? null,
         firma: hall.doc.firma?.agente ?? null,
@@ -1844,6 +1852,7 @@ export function createCanalRoutes(options: {
           asunto: hall.doc.asunto ?? null,
           prioridad: hall.doc.prioridad ?? null,
           vence: hall.doc.vence ?? null,
+          turno: null,
         },
         hall.doc.ext ?? null,
       );

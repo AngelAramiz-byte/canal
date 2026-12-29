@@ -174,6 +174,7 @@ export type DatosEventoCanal = {
   asunto?: string | null;
   prioridad?: string | null;
   vence?: string | null;
+  turno?: string | null;
 };
 
 export type RolWebhook = { id?: string | null; nombre: string };
@@ -341,6 +342,7 @@ export function dispararWebhookRol(
       asunto: datos.asunto ?? null,
       prioridad: datos.prioridad ?? null,
       vence: datos.vence ?? null,
+      turno: datos.turno ?? null,
       id_evento: crypto.randomUUID(),
     };
     enSegundoPlano(
