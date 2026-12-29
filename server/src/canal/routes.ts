@@ -54,6 +54,7 @@ import {
   type Revision,
   type TipoRevision,
 } from "./v2.ts";
+import { cursorDe, estaActiva, faseDeDoc } from "./filtro-tareas.ts";
 
 /** Auditoría mínima inyectable (el server real envuelve su audit trail). */
 export type CanalAudit = (evento: {
@@ -753,10 +754,36 @@ export function createCanalRoutes(options: {
     const fase = context.req.query("fase")?.trim() || undefined;
     if (fase && !esFaseV2(fase) && fase !== "listo")
       return context.json({ error: "fase inválida." }, 400);
-    const desdeRaw = context.req.query("desde")?.trim();
-    if (desdeRaw && !Number.isFinite(Date.parse(desdeRaw)))
-      return context.json({ error: "desde debe ser fecha ISO." }, 400);
-    const desde = desdeRaw ? new Date(desdeRaw).toISOString() : undefined;
+    const fechaIso = (nombre: string): { valor?: string; error?: string } => {
+      const raw = context.req.query(nombre)?.trim();
+      if (!raw) return {};
+      if (!Number.isFinite(Date.parse(raw)))
+        return { error: `${nombre} debe ser fecha ISO.` };
+      return { valor: new Date(raw).toISOString() };
+    };
+    const desdeR = fechaIso("desde");
+    if (desdeR.error) return context.json({ error: desdeR.error }, 400);
+    const hastaR = fechaIso("hasta");
+    if (hastaR.error) return context.json({ error: hastaR.error }, 400);
+    const venceDesdeR = fechaIso("vence_desde");
+    if (venceDesdeR.error)
+      return context.json({ error: venceDesdeR.error }, 400);
+    const venceHastaR = fechaIso("vence_hasta");
+    if (venceHastaR.error)
+      return context.json({ error: venceHastaR.error }, 400);
+    const prioridadRaw = context.req.query("prioridad")?.trim() || undefined;
+    if (prioridadRaw && !esPrioridad(prioridadRaw))
+      return context.json(
+        { error: "prioridad debe ser baja|normal|alta|urgente." },
+        400,
+      );
+    const vencidasRaw = context.req.query("vencidas")?.trim();
+    const vencidas =
+      vencidasRaw === "1" || vencidasRaw === "true" ? true : undefined;
+    const q = context.req.query("q")?.trim() || undefined;
+    const cursor = context.req.query("cursor")?.trim() || undefined;
+    if (cursor && !/^[^|]+\|.+$/.test(cursor))
+      return context.json({ error: "cursor inválido." }, 400);
     const limitRaw = context.req.query("limit")?.trim();
     if (limitRaw && !/^\d+$/.test(limitRaw))
       return context.json({ error: "limit debe ser entero 1-200." }, 400);
@@ -771,7 +798,14 @@ export function createCanalRoutes(options: {
           ...(context.req.query("asunto")?.trim()
             ? { asunto: context.req.query("asunto")?.trim() }
             : {}),
-          ...(desde ? { desde } : {}),
+          ...(desdeR.valor ? { desde: desdeR.valor } : {}),
+          ...(hastaR.valor ? { hasta: hastaR.valor } : {}),
+          ...(prioridadRaw ? { prioridad: prioridadRaw as Prioridad } : {}),
+          ...(venceDesdeR.valor ? { venceDesde: venceDesdeR.valor } : {}),
+          ...(venceHastaR.valor ? { venceHasta: venceHastaR.valor } : {}),
+          ...(vencidas ? { vencidas: true } : {}),
+          ...(q ? { q } : {}),
+          ...(cursor ? { cursor } : {}),
           limit,
         },
       )
@@ -779,9 +813,14 @@ export function createCanalRoutes(options: {
     const nombres = new Map<string, string>();
     for (const a of await store.listarAgentes().catch(() => []))
       nombres.set(a.id, a.nombre);
+    const ultimo = docs[docs.length - 1];
     return context.json({
       tareas: docs.map((t) => {
         const f = esFaseV2(t.fase) ? t.fase : t.estado;
+        const vencida =
+          estaActiva(t) &&
+          !!t.vence &&
+          Date.parse(t.vence) < Date.now();
         return {
           id: t.id,
           de: t.de,
@@ -793,6 +832,7 @@ export function createCanalRoutes(options: {
           estado: f,
           prioridad: t.prioridad ?? "normal",
           vence: t.vence ?? null,
+          vencida,
           ronda: t.ronda ?? 0,
           turno: t.turno ?? null,
           turno_ext: t.turno_ext ?? null,
@@ -806,6 +846,7 @@ export function createCanalRoutes(options: {
           archivada_en: t.archivada_en ?? null,
         };
       }),
+      next_cursor: docs.length === limit && ultimo ? cursorDe(ultimo) : null,
     });
   });
 
@@ -969,7 +1010,8 @@ export function createCanalRoutes(options: {
       return context.json({ error: "La tarea ya está cerrada." }, 409);
     let tipo: TipoRevision;
     if (esPara && !esDe) {
-      if (faseActual === "pendiente") tipo = "entrega";
+      if (faseActual === "pendiente" || faseActual === "en_proceso")
+        tipo = "entrega";
       else if (faseActual === "fix") tipo = "fix-entrega";
       else
         return context.json(
@@ -1175,6 +1217,535 @@ export function createCanalRoutes(options: {
       },
       200,
     );
+  });
+
+  // Tomar: el ejecutor marca la tarea en_proceso (opcional, antes de entregar).
+  routes.post("/api/canal/tareas/:id/tomar", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const id = context.req.param("id");
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    const hall = await store.leerTarea(id).catch(() => null);
+    if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
+    const yo = r.agente;
+    const esPara = hall.doc.para === yo.id || hall.doc.para === yo.nombre;
+    if (!esPara)
+      return context.json({ error: "Solo para puede tomar la tarea." }, 403);
+    if (hall.fase === "papelera" || hall.doc.archivada === true)
+      return context.json({ error: "La tarea está archivada." }, 409);
+    const fase = faseV2De(hall.doc);
+    if (fase === "en_proceso")
+      return context.json({ id, fase, estado: fase }, 200);
+    if (fase !== "pendiente")
+      return context.json({ error: `No se puede tomar en fase ${fase}.` }, 409);
+    const docNuevo: DocTarea = {
+      ...hall.doc,
+      fase: "en_proceso",
+      estado: "pendiente",
+      turno: hall.doc.para,
+      turno_ext: null,
+    };
+    const ok = await store.guardarTarea(docNuevo).catch(() => false);
+    if (!ok) return context.json({ error: "No se pudo actualizar." }, 500);
+    auditar({ tipo: "enviada", objetivo: id, extra: { fase: "en_proceso" } });
+    return context.json({ id, fase: "en_proceso", estado: "en_proceso" }, 200);
+  });
+
+  // Cancelar/retirar: solo `de`; cierra el hilo como error sin borrarlo.
+  routes.post("/api/canal/tareas/:id/cancelar", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const id = context.req.param("id");
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    const hall = await store.leerTarea(id).catch(() => null);
+    if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
+    const yo = r.agente;
+    const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
+    if (!esDe) return context.json({ error: "Solo de puede cancelar." }, 403);
+    if (hall.fase === "papelera" || !estaActiva(hall.doc))
+      return context.json({ error: "La tarea ya está cerrada." }, 409);
+    const body = (await context.req.json().catch(() => null)) as {
+      motivo?: unknown;
+    } | null;
+    const motivo =
+      typeof body?.motivo === "string" ? body.motivo.trim().slice(0, 500) : "";
+    const ahora = new Date().toISOString();
+    const resumen = `Cancelado${motivo ? `: ${motivo}` : ` por ${yo.nombre}`}`;
+    const ronda = Number(hall.doc.ronda) || 0;
+    const rec: Revision = {
+      id: nuevoId(),
+      ronda,
+      tipo: "cancelacion",
+      por: yo.id,
+      en: ahora,
+      resumen,
+    };
+    const revOk = await store.agregarRevision(id, rec).catch(() => false);
+    if (!revOk) return context.json({ error: "No se pudo guardar." }, 500);
+    const docNuevo: DocTarea = {
+      ...hall.doc,
+      fase: "error",
+      estado: "error",
+      resumen,
+      por: yo.id,
+      terminada: ahora,
+      turno: null,
+      turno_ext: null,
+    };
+    const ok = await store.guardarTarea(docNuevo).catch(() => false);
+    if (!ok) return context.json({ error: "No se pudo actualizar." }, 500);
+    const deNombre = yo.nombre;
+    const paraNombre = await nombreDe(hall.doc.para);
+    notificarRol(
+      { id: hall.doc.para, nombre: paraNombre },
+      "tarea_terminada",
+      {
+        id,
+        de: deNombre,
+        para: paraNombre,
+        estado: "error",
+        fase: "error",
+        destino: hall.doc.destino ?? null,
+        ext: hall.doc.ext ?? null,
+        firma: hall.doc.firma?.agente ?? null,
+        ronda,
+        asunto: hall.doc.asunto ?? null,
+        prioridad: hall.doc.prioridad ?? null,
+        vence: hall.doc.vence ?? null,
+      },
+      hall.doc.ext ?? null,
+    );
+    auditar({ tipo: "cerrada", objetivo: id, extra: { cancelada: true } });
+    return context.json({ id, fase: "error", estado: "error", resumen }, 200);
+  });
+
+  // Reabrir: solo `de`, desde cerrada o papelera; vuelve a pendiente para `para`.
+  routes.post("/api/canal/tareas/:id/reabrir", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const id = context.req.param("id");
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    const hall = await store.leerTarea(id).catch(() => null);
+    if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
+    const yo = r.agente;
+    const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
+    if (!esDe) return context.json({ error: "Solo de puede reabrir." }, 403);
+    const enPapelera = hall.fase === "papelera";
+    if (!enPapelera && estaActiva(hall.doc) && faseV2De(hall.doc) !== "error")
+      return context.json({ error: "La tarea ya está abierta." }, 409);
+    const body = (await context.req.json().catch(() => null)) as {
+      motivo?: unknown;
+    } | null;
+    const motivo =
+      typeof body?.motivo === "string" ? body.motivo.trim().slice(0, 500) : "";
+    const ahora = new Date().toISOString();
+    const ronda = Number(hall.doc.ronda) || 0;
+    const limpio = { ...hall.doc } as Record<string, unknown>;
+    delete limpio.papelera;
+    delete limpio.archivada_por;
+    delete limpio.motivo;
+    const docNuevo: DocTarea = {
+      ...(limpio as unknown as DocTarea),
+      fase: "pendiente",
+      estado: "pendiente",
+      turno: hall.doc.para,
+      turno_ext: null,
+      archivada: false,
+      archivada_en: null,
+      verificado_por: null,
+      verificada_en: null,
+    };
+    delete docNuevo.resumen;
+    delete docNuevo.por;
+    delete docNuevo.terminada;
+    const rec: Revision = {
+      id: nuevoId(),
+      ronda,
+      tipo: "reabierto",
+      por: yo.id,
+      en: ahora,
+      resumen: motivo || `Reabierto por ${yo.nombre}`,
+    };
+    const revOk = await store.agregarRevision(id, rec).catch(() => false);
+    if (!revOk) return context.json({ error: "No se pudo guardar." }, 500);
+    const ok = await (enPapelera
+      ? store.restaurarTarea(docNuevo)
+      : store.guardarTarea(docNuevo)
+    ).catch(() => false);
+    if (!ok) return context.json({ error: "No se pudo reabrir." }, 500);
+    const deNombre = yo.nombre;
+    const paraNombre = await nombreDe(hall.doc.para);
+    notificarRol(
+      { id: hall.doc.para, nombre: paraNombre },
+      "tarea_nueva",
+      {
+        id,
+        de: deNombre,
+        para: paraNombre,
+        estado: "pendiente",
+        fase: "pendiente",
+        destino: hall.doc.destino ?? null,
+        ext: hall.doc.ext ?? null,
+        firma: hall.doc.firma?.agente ?? null,
+        ronda,
+        asunto: hall.doc.asunto ?? null,
+        prioridad: hall.doc.prioridad ?? null,
+        vence: hall.doc.vence ?? null,
+      },
+      hall.doc.ext ?? null,
+    );
+    auditar({ tipo: "enviada", objetivo: id, extra: { reabierta: true } });
+    return context.json({ id, fase: "pendiente", turno: hall.doc.para }, 200);
+  });
+
+  // Reasignar: solo `de`, tarea activa; cambia `para` (y opcional `ext`).
+  routes.post("/api/canal/tareas/:id/reasignar", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const id = context.req.param("id");
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    const hall = await store.leerTarea(id).catch(() => null);
+    if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
+    const yo = r.agente;
+    const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
+    if (!esDe) return context.json({ error: "Solo de puede reasignar." }, 403);
+    if (!estaActiva(hall.doc))
+      return context.json({ error: "La tarea está cerrada." }, 409);
+    const body = (await context.req.json().catch(() => null)) as {
+      para?: unknown;
+      ext?: unknown;
+      motivo?: unknown;
+    } | null;
+    const paraRaw = typeof body?.para === "string" ? body.para.trim() : "";
+    if (!paraRaw) return context.json({ error: "para requerido." }, 400);
+    const target = await buscarAgente(paraRaw);
+    if (!target)
+      return context.json({ error: "para no es un agente registrado." }, 400);
+    let extNorm: string | null = null;
+    if (body?.ext !== undefined && body.ext !== null && body.ext !== "") {
+      const pe = parseExt(body.ext);
+      if ("error" in pe) return context.json({ error: pe.error }, 400);
+      extNorm = pe.valor;
+      if (extensiones && !extPermitida(extensiones, target, extNorm))
+        return context.json(
+          { error: "ext no registrada para el destinatario." },
+          400,
+        );
+    }
+    const ronda = Number(hall.doc.ronda) || 0;
+    const docNuevo: DocTarea = {
+      ...hall.doc,
+      para: target.id,
+      fase: "pendiente",
+      estado: "pendiente",
+      turno: target.id,
+      turno_ext: null,
+      ...(extNorm ? { ext: extNorm } : { ext: undefined }),
+    };
+    const ok = await store.guardarTarea(docNuevo).catch(() => false);
+    if (!ok) return context.json({ error: "No se pudo actualizar." }, 500);
+    const motivo =
+      typeof body?.motivo === "string" ? body.motivo.trim().slice(0, 300) : "";
+    const resumen = `Reasignado a ${target.nombre}${extNorm ? ` (${extNorm})` : ""}${motivo ? `: ${motivo}` : ""}`;
+    await store
+      .agregarRevision(id, {
+        id: nuevoId(),
+        ronda,
+        tipo: "reasignacion",
+        por: yo.id,
+        en: new Date().toISOString(),
+        resumen,
+      })
+      .catch(() => false);
+    notificarRol(
+      { id: target.id, nombre: target.nombre },
+      "tarea_nueva",
+      {
+        id,
+        de: yo.nombre,
+        para: target.nombre,
+        estado: "pendiente",
+        fase: "pendiente",
+        destino: hall.doc.destino ?? null,
+        ext: extNorm,
+        firma: hall.doc.firma?.agente ?? null,
+        ronda,
+        asunto: hall.doc.asunto ?? null,
+        prioridad: hall.doc.prioridad ?? null,
+        vence: hall.doc.vence ?? null,
+      },
+      extNorm,
+    );
+    return context.json(
+      { id, para: target.id, para_nombre: target.nombre, fase: "pendiente" },
+      200,
+    );
+  });
+
+  // CC: solo `de`, tarea activa; agrega/quita lectores.
+  routes.post("/api/canal/tareas/:id/cc", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const id = context.req.param("id");
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    const hall = await store.leerTarea(id).catch(() => null);
+    if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
+    const yo = r.agente;
+    const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
+    if (!esDe) return context.json({ error: "Solo de puede editar cc." }, 403);
+    if (!estaActiva(hall.doc))
+      return context.json({ error: "La tarea está cerrada." }, 409);
+    const body = (await context.req.json().catch(() => null)) as {
+      agregar?: unknown;
+      quitar?: unknown;
+    } | null;
+    const agregarRaw = Array.isArray(body?.agregar) ? body.agregar : [];
+    const quitarRaw = Array.isArray(body?.quitar) ? body.quitar : [];
+    if (!agregarRaw.length && !quitarRaw.length)
+      return context.json({ error: "agregar o quitar requerido." }, 400);
+    let cc: CcNorm[] = [...(hall.doc.cc ?? [])];
+    for (const item of quitarRaw) {
+      const raw =
+        typeof item === "string"
+          ? item.trim()
+          : item && typeof item === "object" && !Array.isArray(item)
+            ? String((item as Record<string, unknown>).para ?? "").trim()
+            : "";
+      if (!raw) return context.json({ error: "quitar inválido." }, 400);
+      const a = await buscarAgente(raw);
+      const idQ = a?.id ?? raw;
+      cc = cc.filter((c) => c.para !== idQ && c.para !== raw);
+    }
+    const nuevos: { agente: Agente; ext?: string }[] = [];
+    for (const item of agregarRaw) {
+      let raw = "";
+      let extRaw: unknown;
+      let tieneExt = false;
+      if (typeof item === "string") raw = item.trim();
+      else if (item && typeof item === "object" && !Array.isArray(item)) {
+        const o = item as Record<string, unknown>;
+        raw = typeof o.para === "string" ? o.para.trim() : "";
+        if (o.ext !== undefined) {
+          tieneExt = true;
+          extRaw = o.ext;
+        }
+      }
+      if (!raw) return context.json({ error: "agregar inválido." }, 400);
+      const a = await buscarAgente(raw);
+      if (!a)
+        return context.json({ error: "cc: agente no registrado." }, 400);
+      if (a.id === hall.doc.de || a.id === hall.doc.para || a.id === yo.id)
+        return context.json(
+          { error: "cc no puede incluir a de, para ni a ti mismo." },
+          400,
+        );
+      let extCc: string | undefined;
+      if (tieneExt) {
+        const pe = parseExt(extRaw);
+        if ("error" in pe) return context.json({ error: pe.error }, 400);
+        extCc = pe.valor;
+        if (extensiones && !extPermitida(extensiones, a, extCc))
+          return context.json(
+            { error: "cc.ext no registrada para el destinatario." },
+            400,
+          );
+      }
+      if (cc.some((c) => c.para === a.id && (c.ext ?? "") === (extCc ?? "")))
+        continue;
+      cc.push({ para: a.id, ...(extCc !== undefined ? { ext: extCc } : {}) });
+      nuevos.push({ agente: a, ...(extCc !== undefined ? { ext: extCc } : {}) });
+    }
+    if (cc.length > 20) return context.json({ error: "cc máximo 20." }, 400);
+    const docNuevo: DocTarea = {
+      ...hall.doc,
+      ...(cc.length ? { cc } : { cc: undefined }),
+    };
+    const ok = await store.guardarTarea(docNuevo).catch(() => false);
+    if (!ok) return context.json({ error: "No se pudo actualizar." }, 500);
+    const deNombre = yo.nombre;
+    const paraNombre = await nombreDe(hall.doc.para);
+    for (const n of nuevos) {
+      notificarRol(
+        { id: n.agente.id, nombre: n.agente.nombre },
+        "tarea_copia",
+        {
+          id,
+          de: deNombre,
+          para: paraNombre,
+          estado: faseDeDoc(hall.doc),
+          fase: faseDeDoc(hall.doc),
+          destino: hall.doc.destino ?? null,
+          ext: n.ext ?? null,
+          firma: hall.doc.firma?.agente ?? null,
+          ronda: Number(hall.doc.ronda) || 0,
+          asunto: hall.doc.asunto ?? null,
+          prioridad: hall.doc.prioridad ?? null,
+          vence: hall.doc.vence ?? null,
+        },
+        n.ext ?? null,
+      );
+    }
+    return context.json({ id, cc: cc ?? [] }, 200);
+  });
+
+  // Comentario de avance: de o para; no cambia fase/turno; cc sigue solo lectura.
+  routes.post("/api/canal/tareas/:id/comentarios", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const id = context.req.param("id");
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    const hall = await store.leerTarea(id).catch(() => null);
+    if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
+    const yo = r.agente;
+    const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
+    const esPara = hall.doc.para === yo.id || hall.doc.para === yo.nombre;
+    if (!esDe && !esPara)
+      return context.json(
+        { error: "Solo de o para pueden comentar; cc es solo lectura." },
+        403,
+      );
+    if (!estaActiva(hall.doc))
+      return context.json({ error: "La tarea ya está cerrada." }, 409);
+    const body = (await context.req.json().catch(() => null)) as {
+      resumen?: unknown;
+      adjuntos?: unknown;
+      firma?: unknown;
+    } | null;
+    const resumen =
+      typeof body?.resumen === "string" ? body.resumen.trim() : "";
+    if (!resumen || resumen.length > 8000)
+      return context.json({ error: "resumen requerido (1-8000)." }, 400);
+    let adjuntosRev: AdjuntoV2[] | undefined;
+    if (body?.adjuntos !== undefined) {
+      const pa = parseAdjuntosV2(body.adjuntos);
+      if ("error" in pa) return context.json({ error: pa.error }, 400);
+      if (pa.adjuntos.length) adjuntosRev = adjuntosFijos(pa.adjuntos);
+    }
+    const ronda = Number(hall.doc.ronda) || 0;
+    let firmaGuardada: FirmaVerificada | Firma | null = null;
+    if (extensiones) {
+      const pf = parseFirmaObjeto(body?.firma);
+      if ("error" in pf) return context.json({ error: pf.error }, 400);
+      const firma = pf.firma;
+      if (!firmaVigente(firma))
+        return context.json(
+          { error: "firma vencida (ts fuera de ventana)." },
+          400,
+        );
+      const canon = canonRevision({
+        de: yo.nombre,
+        firma,
+        id,
+        tipo: "comentario",
+        ronda,
+        resumen,
+        adjuntos: adjuntosRev ?? [],
+      });
+      const vf = verificarFirma(extensiones, yo, firma, canon);
+      if (!vf.ok) return context.json({ error: vf.error }, 403);
+      const nk = `${yo.id}:${firma.agente}:${firma.nonce}`;
+      if (nonceUsado(nk))
+        return context.json({ error: "firma repetida (nonce)." }, 409);
+      guardarNonce(nk, Date.parse(firma.ts) + VENTANA_FIRMA_MS);
+      firmaGuardada = { ...firma, verificado: true };
+    }
+    const rec: Revision = {
+      id: nuevoId(),
+      ronda,
+      tipo: "comentario",
+      por: yo.id,
+      en: new Date().toISOString(),
+      resumen,
+      ...(adjuntosRev?.length ? { adjuntos: adjuntosRev } : {}),
+      ...(firmaGuardada ? { firma: firmaGuardada } : {}),
+    };
+    const ok = await store.agregarRevision(id, rec).catch(() => false);
+    if (!ok) return context.json({ error: "No se pudo guardar." }, 500);
+    const deNombre = await nombreDe(hall.doc.de);
+    const paraNombre = await nombreDe(hall.doc.para);
+    const destinoRol = esPara
+      ? { id: hall.doc.de, nombre: deNombre }
+      : { id: hall.doc.para, nombre: paraNombre };
+    notificarRol(
+      destinoRol,
+      "tarea_comentario",
+      {
+        id,
+        de: deNombre,
+        para: paraNombre,
+        estado: faseDeDoc(hall.doc),
+        fase: faseDeDoc(hall.doc),
+        destino: hall.doc.destino ?? null,
+        ext: hall.doc.ext ?? null,
+        firma: hall.doc.firma?.agente ?? null,
+        ronda,
+        asunto: hall.doc.asunto ?? null,
+        prioridad: hall.doc.prioridad ?? null,
+        vence: hall.doc.vence ?? null,
+      },
+      hall.doc.ext ?? null,
+    );
+    return context.json({ id, comentario: rec }, 201);
+  });
+
+  // Alertas por vencimiento/prioridad para mi rol (de/para).
+  routes.get("/api/canal/alertas", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const horasRaw = Number(context.req.query("horas") ?? "24");
+    const horas = Number.isFinite(horasRaw)
+      ? Math.max(1, Math.min(168, Math.floor(horasRaw)))
+      : 24;
+    const yo = r.agente;
+    const filas = await store
+      .listarTareas({ id: yo.id, nombre: yo.nombre }, { limit: 200 })
+      .catch(() => []);
+    const mias = filas.filter(
+      (t) =>
+        (t.de === yo.id ||
+          t.de === yo.nombre ||
+          t.para === yo.id ||
+          t.para === yo.nombre) &&
+        estaActiva(t),
+    );
+    const ahoraMs = Date.now();
+    const limiteMs = ahoraMs + horas * 3_600_000;
+    const compacta = (t: DocTarea) => ({
+      id: t.id,
+      de: t.de,
+      para: t.para,
+      asunto: t.asunto ?? null,
+      fase: faseDeDoc(t),
+      prioridad: t.prioridad ?? "normal",
+      vence: t.vence ?? null,
+      ronda: t.ronda ?? 0,
+      turno: t.turno ?? null,
+      creada: t.creada,
+    });
+    const vencidas = mias.filter(
+      (t) => t.vence && Date.parse(t.vence) < ahoraMs,
+    );
+    const porVencer = mias.filter((t) => {
+      if (!t.vence) return false;
+      const v = Date.parse(t.vence);
+      return v >= ahoraMs && v <= limiteMs;
+    });
+    const prioritarias = mias.filter(
+      (t) => t.prioridad === "alta" || t.prioridad === "urgente",
+    );
+    return context.json({
+      ahora: new Date(ahoraMs).toISOString(),
+      horas,
+      vencidas: vencidas.map(compacta),
+      por_vencer: porVencer.map(compacta),
+      prioritarias: prioritarias.map(compacta),
+    });
   });
 
   // Cerrar: solo el destinatario puede cerrar lo que va para él; queda firmado `por`.

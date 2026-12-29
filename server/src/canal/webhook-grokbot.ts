@@ -157,7 +157,8 @@ export type EventoCanal =
   | "tarea_fix"
   | "tarea_fix_revision"
   | "tarea_lista"
-  | "tarea_terminada";
+  | "tarea_terminada"
+  | "tarea_comentario";
 
 export type DatosEventoCanal = {
   id: string;

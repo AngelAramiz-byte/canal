@@ -9,6 +9,7 @@ import {
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FirmaVerificada } from "./extensiones.ts";
+import { filtrarTareas } from "./filtro-tareas.ts";
 import type {
   ActividadRol,
   Agente,
@@ -174,6 +175,20 @@ export class ArchivoStore implements CanalStore {
     );
     return true;
   }
+  async restaurarTarea(doc: DocTarea) {
+    const p = this.paths(doc.id);
+    if (existsSync(p.tarea) || existsSync(p.proc) || existsSync(p.res))
+      return false;
+    mkdirSync(this.dir, { recursive: true });
+    writeFileSync(
+      p.tarea,
+      JSON.stringify({ ...doc, canal: "v1" as const }, null, 2),
+    );
+    try {
+      rmSync(p.papel);
+    } catch {}
+    return true;
+  }
   async revisiones(id: string) {
     try {
       const d = JSON.parse(readFileSync(this.paths(id).rev, "utf8")) as unknown;
@@ -268,7 +283,6 @@ export class ArchivoStore implements CanalStore {
     } catch {
       return out;
     }
-    const asunto = filtros.asunto?.trim().toLowerCase();
     for (const f of archivos) {
       if (f.startsWith("_") || f.startsWith(".")) continue;
       const m = /^(.+)\.(tarea|en_proceso|resultado|papelera)\.json$/.exec(f);
@@ -283,17 +297,9 @@ export class ArchivoStore implements CanalStore {
             ? doc.fase
             : doc.estado
           : this.faseDeDoc(ext, doc);
-      if (filtros.para && doc.para !== filtros.para) continue;
-      if (filtros.de && doc.de !== filtros.de) continue;
-      if (filtros.fase && fase !== filtros.fase) continue;
-      if (asunto && !(doc.asunto ?? "").toLowerCase().includes(asunto))
-        continue;
-      if (filtros.desde && String(doc.creada ?? "") < filtros.desde) continue;
       out.push({ ...doc, estado: fase });
     }
-    out.sort((a, b) => String(b.creada).localeCompare(String(a.creada)));
-    const limit = Math.max(1, Math.min(200, filtros.limit ?? 50));
-    return out.slice(0, limit);
+    return filtrarTareas(out, filtros);
   }
   async rolesActividad(): Promise<ActividadRol[]> {
     const agentes = this.leerReg();

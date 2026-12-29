@@ -185,3 +185,16 @@ el mismo `id_evento` para dedupe. Si `globalThis.waitUntil` existe, lo usa.
   verificación v2 mueve automáticamente a archivo/papelera.
 - Aplicar SQL y configurar `CANAL_WEBHOOKS` es manual; este cambio no despliega ni
   toca Render/Infisical/Supabase producción.
+
+## 6. Gestion de hilos (tomar, cancelar, reabrir, reasignar, cc, comentarios, alertas)
+
+Requiere aplicar `server/sql/canal/10_canal_gestion.sql` (amplía los `tipo` permitidos en `canal_revisiones` a `comentario`, `reasignacion`, `reabierto`, `cancelacion`).
+
+- `POST /api/canal/tareas/:id/tomar` (solo `para`): `pendiente -> en_proceso`. Se puede entregar desde `en_proceso`.
+- `POST /api/canal/tareas/:id/cancelar` (solo `de`, activa): cierra como `error` con `resumen` y revisión `cancelacion`.
+- `POST /api/canal/tareas/:id/reabrir` (solo `de`, cerrada o en papelera): vuelve a `pendiente` para `para`; revisión `reabierto`; si estaba archivada la restaura desde `canal_papelera`.
+- `POST /api/canal/tareas/:id/reasignar` (solo `de`, activa) `{para, ext?, motivo?}`: cambia destinatario y `ext`, vuelve a `pendiente`/turno nuevo; revisión `reasignacion`; avisa `tarea_nueva`.
+- `POST /api/canal/tareas/:id/cc` (solo `de`, activa) `{agregar?: [...], quitar?: [...]}`: mantiene `cc` (máx 20); avisa `tarea_copia` a los nuevos.
+- `POST /api/canal/tareas/:id/comentarios` (`de` o `para`, activa) `{resumen, adjuntos?, firma?}`: agrega revisión `comentario` sin cambiar fase/turno; `cc` sigue sin escribir; avisa `tarea_comentario`.
+- `GET /api/canal/alertas?horas=24`: para mi rol (`de`/`para`) devuelve `vencidas`, `por_vencer` y `prioritarias` (alta/urgente) activas.
+- `GET /api/canal/tareas` filtros nuevos: `prioridad`, `hasta` (creada ISO), `vence_desde`, `vence_hasta`, `vencidas=1`, `q` (texto en asunto/tarea/resumen/id), `cursor` + `next_cursor` (paginación estable por `creada` desc, `id` desc); cada item incluye `vencida`.
