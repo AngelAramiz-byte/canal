@@ -1,5 +1,9 @@
 {
   "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    // `server/src/canal` is also loaded by Deno (Supabase Edge Function), which requires explicit .ts extensions.
+    "allowImportingTsExtensions": true
+  },
   // `scripts` too: the migration runner and the culler entrypoint ship in the image, so they are
   // product code that happens to live outside `src`.
   //

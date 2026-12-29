@@ -1,3 +1,5 @@
+import { entornoCanal } from "./env.ts";
+
 export const GROKBOT_ID = "438b74ea-ea8d-47bc-a416-7064aa4a5845";
 export const GROKBOT_NOMBRE = "grokbot";
 
@@ -81,7 +83,7 @@ function dispararWebhookGrokbotLegacy(
   datos: WebhookDatos,
   opciones: WebhookOpciones = {},
 ): void {
-  const env = opciones.env ?? process.env;
+  const env = opciones.env ?? entornoCanal();
   const destino = resolverWebhook(datos, env);
   if (!destino) {
     if (
@@ -104,46 +106,48 @@ function dispararWebhookGrokbotLegacy(
     return;
   }
 
-  void (async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(),
-      opciones.timeoutMs ?? 5000,
-    );
-    try {
-      const res = await hacerFetch(destino.url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${destino.token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          id: datos.id,
-          evento: datos.evento,
-          de: datos.de,
-          para: datos.para,
-          estado: datos.estado,
-          destino: datos.destino,
-          ...(datos.ext ? { ext: datos.ext } : {}),
-          ...(datos.firma ? { firma: datos.firma } : {}),
-        }),
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        console.warn(
-          `[canal/webhook] respuesta ${res.status} (evento=${datos.evento})`,
-        );
-      }
-    } catch (e) {
-      // Solo el nombre del error: nunca la URL, el token ni las cabeceras.
-      const nombre = (e as Error)?.name ?? "Error";
-      console.warn(
-        `[canal/webhook] fallo de envio (evento=${datos.evento}, ${nombre})`,
+  enSegundoPlano(
+    (async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(),
+        opciones.timeoutMs ?? 5000,
       );
-    } finally {
-      clearTimeout(timer);
-    }
-  })();
+      try {
+        const res = await hacerFetch(destino.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${destino.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            id: datos.id,
+            evento: datos.evento,
+            de: datos.de,
+            para: datos.para,
+            estado: datos.estado,
+            destino: datos.destino,
+            ...(datos.ext ? { ext: datos.ext } : {}),
+            ...(datos.firma ? { firma: datos.firma } : {}),
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          console.warn(
+            `[canal/webhook] respuesta ${res.status} (evento=${datos.evento})`,
+          );
+        }
+      } catch (e) {
+        // Solo el nombre del error: nunca la URL, el token ni las cabeceras.
+        const nombre = (e as Error)?.name ?? "Error";
+        console.warn(
+          `[canal/webhook] fallo de envio (evento=${datos.evento}, ${nombre})`,
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    })(),
+  );
 }
 
 export type EventoCanal =
@@ -187,9 +191,10 @@ function parseWebhooksCanal(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
       return null;
     const out: Record<string, EntradaRolHook> = {};
-    for (const [rol, valor] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!valor || typeof valor !== "object" || Array.isArray(valor))
-        continue;
+    for (const [rol, valor] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (!valor || typeof valor !== "object" || Array.isArray(valor)) continue;
       const o = valor as Record<string, unknown>;
       const url = typeof o.url === "string" ? o.url.trim() : "";
       const token = typeof o.token === "string" ? o.token.trim() : "";
@@ -216,7 +221,9 @@ function parseWebhooksCanal(
     }
     return out;
   } catch {
-    console.warn("[canal/webhook] CANAL_WEBHOOKS JSON inválido; queda desactivado");
+    console.warn(
+      "[canal/webhook] CANAL_WEBHOOKS JSON inválido; queda desactivado",
+    );
     return null;
   }
 }
@@ -231,9 +238,7 @@ export function resolverWebhookRol(
   const nombre = rol.nombre.trim();
   const id = (rol.id ?? "").trim();
   const entrada =
-    mapa[nombre] ??
-    (id ? mapa[id] : undefined) ??
-    mapa[nombre.toLowerCase()];
+    mapa[nombre] ?? (id ? mapa[id] : undefined) ?? mapa[nombre.toLowerCase()];
   if (!entrada) return null;
   const k = (extObjetivo ?? "").trim();
   if (k && k.toUpperCase() !== "DF" && entrada.extensions?.[k])
@@ -242,9 +247,14 @@ export function resolverWebhookRol(
 }
 
 function enSegundoPlano(p: Promise<void>) {
-  const wu = (
-    globalThis as { waitUntil?: (promise: Promise<unknown>) => void }
-  ).waitUntil;
+  const g = globalThis as {
+    EdgeRuntime?: { waitUntil?: (promise: Promise<unknown>) => void };
+    waitUntil?: (promise: Promise<unknown>) => void;
+  };
+  const wu =
+    typeof g.EdgeRuntime?.waitUntil === "function"
+      ? g.EdgeRuntime.waitUntil.bind(g.EdgeRuntime)
+      : g.waitUntil;
   if (typeof wu === "function") {
     try {
       wu(p);
@@ -306,12 +316,14 @@ export function dispararWebhookRol(
   rol: RolWebhook,
   opciones: WebhookOpciones & { targetExt?: string | null } = {},
 ): void {
-  const env = opciones.env ?? process.env;
+  const env = opciones.env ?? entornoCanal();
   const destino = resolverWebhookRol(rol, opciones.targetExt, env);
   if (destino) {
     const hacerFetch = opciones.fetch ?? globalThis.fetch;
     if (typeof hacerFetch !== "function") {
-      console.warn(`[canal/webhook] fetch no disponible (evento=${datos.evento})`);
+      console.warn(
+        `[canal/webhook] fetch no disponible (evento=${datos.evento})`,
+      );
       return;
     }
     const cuerpo: Record<string, unknown> = {
@@ -341,8 +353,7 @@ export function dispararWebhookRol(
     );
     return;
   }
-  const esGrok =
-    esGrokbot(rol.id ?? "") || esGrokbot(rol.nombre);
+  const esGrok = esGrokbot(rol.id ?? "") || esGrokbot(rol.nombre);
   if (
     esGrok &&
     (datos.evento === "tarea_nueva" || datos.evento === "tarea_terminada")

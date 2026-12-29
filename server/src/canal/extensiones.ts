@@ -1,4 +1,6 @@
-﻿import { createPublicKey, verify, type KeyObject } from "node:crypto";
+﻿import { Buffer } from "node:buffer";
+import { createPublicKey, verify, type KeyObject } from "node:crypto";
+import { entornoCanal } from "./env.ts";
 
 /**
  * Extensiones por rol (subagentes) y firma Ed25519 del agente que crea/cierra.
@@ -310,7 +312,7 @@ export function parseExtensionesConfig(
 }
 
 export function cargarExtensionesEnv(
-  env: Record<string, string | undefined> = process.env,
+  env: Record<string, string | undefined> = entornoCanal(),
 ): ExtensionesConfig | undefined {
   const raw = (env.CANAL_EXTENSIONES ?? "").trim();
   if (!raw) return undefined;

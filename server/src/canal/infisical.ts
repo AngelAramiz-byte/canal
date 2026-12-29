@@ -9,11 +9,15 @@
  * (humano) y lo guardan en su config. Así gastamos 1 identidad, no N.
  */
 
+import { entornoCanal } from "./env.ts";
+
 export type SecretosCanal = {
   bootstrap: string;
   databaseUrl: string;
   supabaseUrl?: string;
   supabaseServiceKey?: string;
+  /** Todos los secretos crudos de Infisical (para CANAL_EXTENSIONES, webhooks, etc.). */
+  vars?: Record<string, string>;
   fuente?: "env" | "infisical";
 };
 
@@ -64,7 +68,7 @@ async function leer(
 }
 
 export async function cargarSecretos(
-  env: NodeJS.ProcessEnv = process.env,
+  env: Record<string, string | undefined> = entornoCanal(),
 ): Promise<SecretosCanal> {
   const bEnv = (env.CANAL_BOOTSTRAP ?? "").trim();
   const dEnv = (env.CANAL_DATABASE_URL ?? "").trim();
@@ -107,6 +111,7 @@ export async function cargarSecretos(
       ...(sec.SUPABASE_SERVICE_ROLE_KEY
         ? { supabaseServiceKey: sec.SUPABASE_SERVICE_ROLE_KEY.trim() }
         : {}),
+      vars: sec,
     },
   };
   return cache.sec;

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createCanalRoutes } from "../src/canal/routes";
+import { ArchivoStore } from "../src/canal/store-archivo";
 
 const BOOT = "alta-mcp-prueba";
 const dirs: string[] = [];
@@ -16,7 +17,10 @@ afterEach(() => {
 async function env() {
   const dir = mkdtempSync(join(tmpdir(), "canal-mcp-"));
   dirs.push(dir);
-  const app = createCanalRoutes({ bootstrap: BOOT, bandejaDir: dir });
+  const app = createCanalRoutes({
+    bootstrap: BOOT,
+    store: new ArchivoStore(dir),
+  });
   const reg = async (nombre: string) => {
     const r = await app.request("http://x/api/canal/agentes/registrar", {
       method: "POST",

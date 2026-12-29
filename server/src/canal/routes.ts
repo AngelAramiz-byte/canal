@@ -7,18 +7,20 @@ import {
   normalizarNombre,
   nuevoId,
   nuevoToken,
-} from "./auth";
+} from "./auth.ts";
 import {
   AGE_RE,
-  ArchivoStore,
   SupaStore,
-  defaultBandejaDir,
   type Agente,
   type CanalStore,
   type DocTarea,
-} from "./store";
-import { crearArchivos, type Archivos } from "./archivos";
-import { montarMcp } from "./mcp";
+} from "./store.ts";
+import {
+  crearArchivos,
+  type Archivos,
+  type ArchivosLocal,
+} from "./archivos.ts";
+import { montarMcp } from "./mcp.ts";
 import {
   VENTANA_FIRMA_MS,
   canonResultado,
@@ -32,14 +34,14 @@ import {
   type ExtensionesConfig,
   type Firma,
   type FirmaVerificada,
-} from "./extensiones";
+} from "./extensiones.ts";
 import {
   GROKBOT_NOMBRE,
   dispararWebhookRol,
   esGrokbot,
   type EventoCanal,
   type WebhookOpciones,
-} from "./webhook-grokbot";
+} from "./webhook-grokbot.ts";
 import {
   adjuntosFijos,
   esFaseV2,
@@ -51,7 +53,7 @@ import {
   type Prioridad,
   type Revision,
   type TipoRevision,
-} from "./v2";
+} from "./v2.ts";
 
 /** Auditoría mínima inyectable (el server real envuelve su audit trail). */
 export type CanalAudit = (evento: {
@@ -148,26 +150,34 @@ function ipDe(context: { req: { header: (n: string) => string | undefined } }) {
 export function createCanalRoutes(options: {
   bootstrap?: string;
   databaseUrl?: string;
-  bandejaDir?: string;
+  /** Inyección (ArchivoStore en tests/local; SupaStore en Edge). */
+  store?: CanalStore;
   audit?: CanalAudit;
   supabaseUrl?: string;
   supabaseServiceKey?: string;
+  /** Driver de disco opcional para dev/tests; Edge no lo pasa. */
+  archivosLocal?: ArchivosLocal;
+  maxFileBytes?: number;
   webhook?: WebhookOpciones;
   extensiones?: ExtensionesConfig;
 }) {
   const { audit } = options;
   const bootstrap = options.bootstrap?.trim() ? options.bootstrap.trim() : null;
   const store: CanalStore =
-    options.databaseUrl?.trim() && !options.bandejaDir
+    options.store ??
+    (options.databaseUrl?.trim()
       ? new SupaStore(options.databaseUrl.trim())
-      : new ArchivoStore(options.bandejaDir ?? defaultBandejaDir());
+      : (() => {
+          throw new Error("createCanalRoutes requiere store o databaseUrl");
+        })());
   const modo = store instanceof SupaStore ? "supa" : "archivos";
   const archivos: Archivos | null = options.databaseUrl?.trim()
     ? crearArchivos({
         url: options.supabaseUrl,
         serviceKey: options.supabaseServiceKey,
         databaseUrl: options.databaseUrl,
-        dir: options.bandejaDir ? `${options.bandejaDir}/archivos` : undefined,
+        local: options.archivosLocal,
+        maxBytes: options.maxFileBytes,
       })
     : null;
   // Límites por instancia (una instancia = un mapa; en Render free hay una sola.
@@ -210,20 +220,13 @@ export function createCanalRoutes(options: {
   const notificarRol = (
     rol: { id: string; nombre: string },
     evento: EventoCanal,
-    datos: Omit<
-      Parameters<typeof dispararWebhookRol>[0],
-      "evento"
-    >,
+    datos: Omit<Parameters<typeof dispararWebhookRol>[0], "evento">,
     targetExt?: string | null,
   ) => {
-    dispararWebhookRol(
-      { ...datos, evento },
-      rol,
-      {
-        ...(options.webhook ?? {}),
-        ...(targetExt ? { targetExt } : {}),
-      },
-    );
+    dispararWebhookRol({ ...datos, evento }, rol, {
+      ...(options.webhook ?? {}),
+      ...(targetExt ? { targetExt } : {}),
+    });
   };
 
   const agenteDe = async (
@@ -422,8 +425,7 @@ export function createCanalRoutes(options: {
       const prev = await store
         .porIdempotencia(yo.id, idemKey)
         .catch(() => null);
-      if (prev)
-        return context.json({ id: prev.id, estado: prev.estado }, 202);
+      if (prev) return context.json({ id: prev.id, estado: prev.estado }, 202);
     }
     const body = (await context.req.json().catch(() => null)) as {
       para?: unknown;
@@ -475,14 +477,9 @@ export function createCanalRoutes(options: {
       return context.json({ error: 'formato inválido (usa "v2").' }, 400);
     const esV2 =
       body?.formato === "v2" ||
-      [
-        "asunto",
-        "prioridad",
-        "vence",
-        "cc",
-        "secreto",
-        "relacionado_con",
-      ].some((k) => body?.[k as keyof typeof body] !== undefined);
+      ["asunto", "prioridad", "vence", "cc", "secreto", "relacionado_con"].some(
+        (k) => body?.[k as keyof typeof body] !== undefined,
+      );
     let asunto: string | null = null;
     let prioridad: Prioridad = "normal";
     let vence: string | null = null;
@@ -763,9 +760,7 @@ export function createCanalRoutes(options: {
     const limitRaw = context.req.query("limit")?.trim();
     if (limitRaw && !/^\d+$/.test(limitRaw))
       return context.json({ error: "limit debe ser entero 1-200." }, 400);
-    const limit = limitRaw
-      ? Math.max(1, Math.min(200, Number(limitRaw)))
-      : 50;
+    const limit = limitRaw ? Math.max(1, Math.min(200, Number(limitRaw))) : 50;
     const docs = await store
       .listarTareas(
         { id: r.agente.id, nombre: r.agente.nombre },
@@ -899,8 +894,7 @@ export function createCanalRoutes(options: {
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
     const hall = await store.leerTarea(id).catch(() => null);
-    if (!hall)
-      return context.json({ error: "No existe esa delegación." }, 404);
+    if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const doc = hall.doc;
     const esDe = doc.de === yo.id || doc.de === yo.nombre;
     const esPara = doc.para === yo.id || doc.para === yo.nombre;
@@ -934,26 +928,38 @@ export function createCanalRoutes(options: {
       if ("error" in pa) return context.json({ error: pa.error }, 400);
       if (pa.adjuntos.length) adjuntosRev = adjuntosFijos(pa.adjuntos);
     }
-    const tipoPedidoRaw = [body?.tipo, body?.veredicto, body?.resultado, body?.estado].find(
-      (v) => typeof v === "string" && v.trim(),
-    );
+    const tipoPedidoRaw = [
+      body?.tipo,
+      body?.veredicto,
+      body?.resultado,
+      body?.estado,
+    ].find((v) => typeof v === "string" && v.trim());
     const tipoPedido =
       typeof tipoPedidoRaw === "string"
         ? tipoPedidoRaw.trim().toLowerCase()
         : "";
-    if (esPara && !esDe && (tipoPedido === "verificacion" || tipoPedido === "verificada" || tipoPedido === "fix-pedido"))
+    if (
+      esPara &&
+      !esDe &&
+      (tipoPedido === "verificacion" ||
+        tipoPedido === "verificada" ||
+        tipoPedido === "fix-pedido")
+    )
       return context.json(
         { error: "para no puede verificar ni pedir fix; eso es de de." },
         403,
       );
-    if (esDe && !esPara && (tipoPedido === "entrega" || tipoPedido === "fix-entrega"))
+    if (
+      esDe &&
+      !esPara &&
+      (tipoPedido === "entrega" || tipoPedido === "fix-entrega")
+    )
       return context.json(
         { error: "de no puede entregar; eso es de para." },
         403,
       );
     const faseActual = faseV2De(doc);
-    const archivada =
-      hall.fase === "papelera" || doc.archivada === true;
+    const archivada = hall.fase === "papelera" || doc.archivada === true;
     if (
       archivada ||
       faseActual === "terminada" ||
@@ -1003,7 +1009,9 @@ export function createCanalRoutes(options: {
         );
       if (faseActual !== "revision")
         return context.json(
-          { error: `Solo de puede revisar en fase revision (actual ${faseActual}).` },
+          {
+            error: `Solo de puede revisar en fase revision (actual ${faseActual}).`,
+          },
           409,
         );
     } else {
@@ -1088,9 +1096,7 @@ export function createCanalRoutes(options: {
           }
         : { estado: "pendiente" }),
     };
-    const revOk = await store
-      .agregarRevision(id, rec)
-      .catch(() => false);
+    const revOk = await store.agregarRevision(id, rec).catch(() => false);
     if (!revOk)
       return context.json({ error: "No se pudo guardar la revisión." }, 500);
     const updOk = await store.guardarTarea(docNuevo).catch(() => false);
