@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import {
   crearLimite,
   extraerBearer,
@@ -15,12 +15,14 @@ import {
   defaultBandejaDir,
   type Agente,
   type CanalStore,
+  type DocTarea,
 } from "./store";
 import { crearArchivos, type Archivos } from "./archivos";
 import { montarMcp } from "./mcp";
 import {
   VENTANA_FIRMA_MS,
   canonResultado,
+  canonRevision,
   canonTarea,
   extPermitida,
   firmaVigente,
@@ -28,14 +30,28 @@ import {
   parseFirmaObjeto,
   verificarFirma,
   type ExtensionesConfig,
+  type Firma,
   type FirmaVerificada,
 } from "./extensiones";
 import {
   GROKBOT_NOMBRE,
-  dispararWebhookGrokbot,
+  dispararWebhookRol,
   esGrokbot,
+  type EventoCanal,
   type WebhookOpciones,
 } from "./webhook-grokbot";
+import {
+  adjuntosFijos,
+  esFaseV2,
+  esPrioridad,
+  parseAdjuntosV2,
+  type AdjuntoV2,
+  type CcNorm,
+  type FaseV2,
+  type Prioridad,
+  type Revision,
+  type TipoRevision,
+} from "./v2";
 
 /** Auditoría mínima inyectable (el server real envuelve su audit trail). */
 export type CanalAudit = (evento: {
@@ -56,6 +72,71 @@ export type CanalAudit = (evento: {
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const TAREA_MAX = 8000;
+const ID_TAREA_RE = /^c-[a-z0-9-]+$/;
+
+function faseV2De(doc: DocTarea): FaseV2 {
+  if (esFaseV2(doc.fase)) return doc.fase;
+  if (esFaseV2(doc.estado)) return doc.estado;
+  if (doc.estado === "listo" || doc.estado === "terminada") return "terminada";
+  if (doc.estado === "error") return "error";
+  return "pendiente";
+}
+
+function armarBloques(doc: DocTarea, revisiones: Revision[]) {
+  const fase = faseV2De(doc);
+  const ronda = revisiones.reduce(
+    (max, r) => Math.max(max, Number(r.ronda) || 0),
+    Number(doc.ronda) || 0,
+  );
+  return {
+    sobre: {
+      id: doc.id,
+      de: doc.de,
+      para: doc.para,
+      destino: doc.destino ?? null,
+      ext: doc.ext ?? null,
+      asunto: doc.asunto ?? null,
+      relacionado_con: doc.relacionado_con ?? null,
+      cc: doc.cc ?? [],
+      prioridad: doc.prioridad ?? "normal",
+      vence: doc.vence ?? null,
+      creada: doc.creada,
+    },
+    encargo: {
+      tarea: doc.tarea,
+      secreto: doc.secreto ?? null,
+      dir: doc.dir ?? null,
+      sesion: doc.sesion ?? null,
+      adjuntos: adjuntosFijos(doc.adjuntos),
+    },
+    estado: {
+      fase,
+      turno:
+        fase === "pendiente" || fase === "en_proceso" || fase === "fix"
+          ? doc.para
+          : fase === "revision"
+            ? doc.de
+            : null,
+      turno_ext: doc.turno_ext ?? null,
+      ronda,
+      verificado_por: doc.verificado_por ?? null,
+      verificada_en: doc.verificada_en ?? null,
+      terminada: doc.terminada ?? null,
+      archivada: doc.archivada === true,
+      archivada_en: doc.archivada_en ?? null,
+    },
+    revisiones: revisiones.map((r) => ({
+      id: r.id,
+      ronda: r.ronda,
+      tipo: r.tipo,
+      por: r.por,
+      en: r.en,
+      resumen: r.resumen,
+      ...(r.adjuntos?.length ? { adjuntos: r.adjuntos } : {}),
+      ...(r.firma ? { firma: r.firma } : {}),
+    })),
+  };
+}
 
 function ipDe(context: { req: { header: (n: string) => string | undefined } }) {
   const fwd = context.req.header("x-forwarded-for");
@@ -115,6 +196,34 @@ export function createCanalRoutes(options: {
     try {
       audit?.(evento);
     } catch {}
+  };
+
+  const buscarAgente = async (valor: string) =>
+    (await store.porId(valor).catch(() => null)) ??
+    (await store.porNombre(valor.toLowerCase()).catch(() => null));
+
+  const nombreDe = async (id: string) => {
+    const a = await store.porId(id).catch(() => null);
+    return a?.nombre ?? id;
+  };
+
+  const notificarRol = (
+    rol: { id: string; nombre: string },
+    evento: EventoCanal,
+    datos: Omit<
+      Parameters<typeof dispararWebhookRol>[0],
+      "evento"
+    >,
+    targetExt?: string | null,
+  ) => {
+    dispararWebhookRol(
+      { ...datos, evento },
+      rol,
+      {
+        ...(options.webhook ?? {}),
+        ...(targetExt ? { targetExt } : {}),
+      },
+    );
   };
 
   const agenteDe = async (
@@ -302,6 +411,20 @@ export function createCanalRoutes(options: {
     const r = await agenteDe(context.req.raw);
     if ("res" in r) return r.res;
     const yo = r.agente;
+    const idemRaw = context.req.header("idempotency-key");
+    const idemKey = (idemRaw ?? "").trim();
+    if (idemKey && !/^[A-Za-z0-9._:-]{1,128}$/.test(idemKey))
+      return context.json(
+        { error: "Idempotency-Key inválido (1-128: letras, números, ._:-)." },
+        400,
+      );
+    if (idemKey) {
+      const prev = await store
+        .porIdempotencia(yo.id, idemKey)
+        .catch(() => null);
+      if (prev)
+        return context.json({ id: prev.id, estado: prev.estado }, 202);
+    }
     const body = (await context.req.json().catch(() => null)) as {
       para?: unknown;
       tarea?: unknown;
@@ -311,6 +434,13 @@ export function createCanalRoutes(options: {
       adjuntos?: unknown;
       ext?: unknown;
       firma?: unknown;
+      formato?: unknown;
+      asunto?: unknown;
+      prioridad?: unknown;
+      vence?: unknown;
+      cc?: unknown;
+      secreto?: unknown;
+      relacionado_con?: unknown;
     } | null;
     const paraRaw = typeof body?.para === "string" ? body.para.trim() : "";
     const tarea = typeof body?.tarea === "string" ? body.tarea.trim() : "";
@@ -340,23 +470,147 @@ export function createCanalRoutes(options: {
       typeof body?.destino === "string" ? body.destino.trim() : "";
     if (destinoPed && !ID_RE.test(destinoPed))
       return context.json({ error: "destino inválido." }, 400);
-    // Adjuntos: solo ids de archivos ya subidos (uuid), máx. 20.
-    const adjuntos = Array.isArray(body?.adjuntos)
-      ? body.adjuntos
-          .filter(
-            (x): x is string =>
-              typeof x === "string" && /^[0-9a-f-]{36}$/.test(x),
-          )
-          .slice(0, 20)
-      : [];
-    if (
-      Array.isArray(body?.adjuntos) &&
-      adjuntos.length !== body.adjuntos.length
-    )
-      return context.json(
-        { error: "adjuntos debe ser una lista de ids de archivo (uuid)." },
-        400,
-      );
+
+    if (body?.formato !== undefined && body.formato !== "v2")
+      return context.json({ error: 'formato inválido (usa "v2").' }, 400);
+    const esV2 =
+      body?.formato === "v2" ||
+      [
+        "asunto",
+        "prioridad",
+        "vence",
+        "cc",
+        "secreto",
+        "relacionado_con",
+      ].some((k) => body?.[k as keyof typeof body] !== undefined);
+    let asunto: string | null = null;
+    let prioridad: Prioridad = "normal";
+    let vence: string | null = null;
+    let relacionadoCon: string | null = null;
+    let secreto: string | null = null;
+    const cc: CcNorm[] = [];
+    const ccAgentes: Agente[] = [];
+    if (esV2) {
+      if (typeof body?.asunto !== "string")
+        return context.json(
+          { error: "asunto requerido en v2 (3-120 caracteres)." },
+          400,
+        );
+      asunto = body.asunto.trim();
+      if (asunto.length < 3 || asunto.length > 120)
+        return context.json(
+          { error: "asunto debe tener 3-120 caracteres." },
+          400,
+        );
+      if (body?.prioridad !== undefined) {
+        if (!esPrioridad(body.prioridad))
+          return context.json(
+            { error: "prioridad debe ser baja|normal|alta|urgente." },
+            400,
+          );
+        prioridad = body.prioridad;
+      }
+      if (
+        body?.vence !== undefined &&
+        body.vence !== null &&
+        body.vence !== ""
+      ) {
+        if (
+          typeof body.vence !== "string" ||
+          !Number.isFinite(Date.parse(body.vence))
+        )
+          return context.json(
+            { error: "vence debe ser una fecha ISO válida o null." },
+            400,
+          );
+        vence = new Date(body.vence).toISOString();
+      }
+      if (
+        body?.relacionado_con !== undefined &&
+        body.relacionado_con !== null &&
+        body.relacionado_con !== ""
+      ) {
+        if (typeof body.relacionado_con !== "string")
+          return context.json({ error: "relacionado_con inválido." }, 400);
+        const rel = body.relacionado_con.trim();
+        if (!ID_RE.test(rel) && !ID_TAREA_RE.test(rel))
+          return context.json({ error: "relacionado_con inválido." }, 400);
+        relacionadoCon = rel;
+      }
+      if (
+        body?.secreto !== undefined &&
+        body.secreto !== null &&
+        body.secreto !== ""
+      ) {
+        if (typeof body.secreto !== "string" || body.secreto.length > 65536)
+          return context.json(
+            { error: "secreto debe ser un bloque age de texto." },
+            400,
+          );
+        secreto = body.secreto.trim() ? body.secreto : null;
+      }
+      if (body?.cc !== undefined && body.cc !== null) {
+        if (!Array.isArray(body.cc) || body.cc.length > 20)
+          return context.json(
+            { error: "cc debe ser un arreglo de hasta 20 elementos." },
+            400,
+          );
+        const vistos = new Set<string>();
+        for (const item of body.cc) {
+          let paraCc = "";
+          let tieneExt = false;
+          let extCcRaw: unknown;
+          if (typeof item === "string") paraCc = item.trim();
+          else if (item && typeof item === "object" && !Array.isArray(item)) {
+            const o = item as Record<string, unknown>;
+            paraCc = typeof o.para === "string" ? o.para.trim() : "";
+            if (o.ext !== undefined) {
+              tieneExt = true;
+              extCcRaw = o.ext;
+            }
+          } else
+            return context.json(
+              { error: "cc inválido (usa {para, ext?})." },
+              400,
+            );
+          if (!paraCc)
+            return context.json({ error: "cc.para requerido." }, 400);
+          const aCc = await buscarAgente(paraCc);
+          if (!aCc)
+            return context.json({ error: "cc: agente no registrado." }, 400);
+          if (aCc.id === yo.id)
+            return context.json(
+              { error: "cc no puede incluirte a ti mismo." },
+              400,
+            );
+          let extCc: string | undefined;
+          if (tieneExt) {
+            const peCc = parseExt(extCcRaw);
+            if ("error" in peCc)
+              return context.json({ error: `cc.ext: ${peCc.error}` }, 400);
+            extCc = peCc.valor;
+            if (extensiones && !extPermitida(extensiones, aCc, extCc))
+              return context.json(
+                { error: "cc.ext no registrada para el destinatario." },
+                400,
+              );
+          }
+          const claveCc = `${aCc.id}:${extCc ?? ""}`;
+          if (vistos.has(claveCc)) continue;
+          vistos.add(claveCc);
+          cc.push({
+            para: aCc.id,
+            ...(extCc !== undefined ? { ext: extCc } : {}),
+          });
+          ccAgentes.push(aCc);
+        }
+      }
+    }
+
+    // Adjuntos: ids legacy (uuid) o shape fijo {nombre,url,sha256,mime}.
+    const pa = parseAdjuntosV2(body?.adjuntos);
+    if ("error" in pa) return context.json({ error: pa.error }, 400);
+    const adjuntos = pa.adjuntos;
     let extNorm: string | null = null;
     let firmaVerificada: FirmaVerificada | null = null;
     if (extensiones) {
@@ -397,50 +651,179 @@ export function createCanalRoutes(options: {
     }
     const id = `c-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(16)}`;
     const creada = new Date().toISOString();
-    const ok = await store
-      .crearTarea({
-        id,
-        de: yo.id,
-        para: dest.id,
-        tarea,
-        ...(dirPed ? { dir: dirPed } : {}),
-        ...(sesionPed ? { sesion: sesionPed } : {}),
-        ...(destinoPed ? { destino: destinoPed } : {}),
-        ...(adjuntos.length ? { adjuntos } : {}),
-        ...(extNorm ? { ext: extNorm } : {}),
-        ...(firmaVerificada ? { firma: firmaVerificada } : {}),
-        creada,
-        estado: "pendiente",
-        canal: "v1",
-      })
-      .catch(() => false);
-    if (!ok)
+    const doc: DocTarea = {
+      id,
+      de: yo.id,
+      para: dest.id,
+      tarea,
+      ...(dirPed ? { dir: dirPed } : {}),
+      ...(sesionPed ? { sesion: sesionPed } : {}),
+      ...(destinoPed ? { destino: destinoPed } : {}),
+      ...(adjuntos.length ? { adjuntos } : {}),
+      ...(extNorm ? { ext: extNorm } : {}),
+      ...(firmaVerificada ? { firma: firmaVerificada } : {}),
+      ...(esV2
+        ? {
+            ...(asunto ? { asunto } : {}),
+            prioridad,
+            vence,
+            ...(secreto ? { secreto } : {}),
+            ...(cc.length ? { cc } : {}),
+            ...(relacionadoCon ? { relacionado_con: relacionadoCon } : {}),
+            fase: "pendiente" as FaseV2,
+            turno: dest.id,
+            ronda: 0,
+            archivada: false,
+            archivada_en: null,
+          }
+        : {}),
+      ...(idemKey ? { idempotency_key: idemKey } : {}),
+      creada,
+      estado: "pendiente",
+      canal: "v1",
+    };
+    const ok = await store.crearTarea(doc).catch(() => false);
+    if (!ok) {
+      if (idemKey) {
+        const prev = await store
+          .porIdempotencia(yo.id, idemKey)
+          .catch(() => null);
+        if (prev)
+          return context.json({ id: prev.id, estado: prev.estado }, 202);
+      }
       return context.json({ error: "No se pudo escribir la tarea." }, 500);
-    if (esGrokbot(dest.id) || esGrokbot(dest.nombre)) {
-      dispararWebhookGrokbot(
-        {
-          id,
-          evento: "tarea_nueva",
-          de: yo.nombre,
-          para: dest.nombre,
-          estado: "pendiente",
-          destino: destinoPed || null,
-          ...(extNorm ? { ext: extNorm } : {}),
-          ...(firmaVerificada ? { firma: firmaVerificada.agente } : {}),
-        },
-        options.webhook,
-      );
+    }
+    notificarRol(
+      { id: dest.id, nombre: dest.nombre },
+      "tarea_nueva",
+      {
+        id,
+        de: yo.nombre,
+        para: dest.nombre,
+        estado: "pendiente",
+        ...(esV2 ? { fase: "pendiente" } : {}),
+        destino: destinoPed || null,
+        ext: extNorm ?? null,
+        firma: firmaVerificada?.agente ?? null,
+        ronda: esV2 ? 0 : null,
+        asunto: esV2 ? asunto : null,
+        prioridad: esV2 ? prioridad : null,
+        vence: esV2 ? vence : null,
+      },
+      extNorm ?? null,
+    );
+    if (esV2) {
+      for (let i = 0; i < cc.length; i += 1) {
+        const c = cc[i];
+        const aCc = ccAgentes[i];
+        notificarRol(
+          { id: aCc.id, nombre: aCc.nombre },
+          "tarea_copia",
+          {
+            id,
+            de: yo.nombre,
+            para: dest.nombre,
+            estado: "pendiente",
+            fase: "pendiente",
+            destino: destinoPed || null,
+            ext: extNorm ?? c.ext ?? null,
+            firma: firmaVerificada?.agente ?? null,
+            ronda: 0,
+            asunto,
+            prioridad,
+            vence,
+          },
+          c.ext ?? null,
+        );
+      }
     }
     auditar({ tipo: "enviada", objetivo: id, extra: { para: dest.nombre } });
     return context.json({ id, estado: "pendiente" }, 202);
   });
 
-  // Mi bandeja: lo pendiente + en proceso + últimos resultados dirigidos a mí.
+  // Listado compacto de hilos donde soy parte (de, para o cc), con filtros.
+  routes.get("/api/canal/tareas", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const resolverFiltro = async (valor: string | undefined) => {
+      const v = valor?.trim();
+      if (!v) return undefined;
+      const a = await buscarAgente(v);
+      return a?.id ?? v;
+    };
+    const para = await resolverFiltro(context.req.query("para"));
+    const de = await resolverFiltro(context.req.query("de"));
+    const fase = context.req.query("fase")?.trim() || undefined;
+    if (fase && !esFaseV2(fase) && fase !== "listo")
+      return context.json({ error: "fase inválida." }, 400);
+    const desdeRaw = context.req.query("desde")?.trim();
+    if (desdeRaw && !Number.isFinite(Date.parse(desdeRaw)))
+      return context.json({ error: "desde debe ser fecha ISO." }, 400);
+    const desde = desdeRaw ? new Date(desdeRaw).toISOString() : undefined;
+    const limitRaw = context.req.query("limit")?.trim();
+    if (limitRaw && !/^\d+$/.test(limitRaw))
+      return context.json({ error: "limit debe ser entero 1-200." }, 400);
+    const limit = limitRaw
+      ? Math.max(1, Math.min(200, Number(limitRaw)))
+      : 50;
+    const docs = await store
+      .listarTareas(
+        { id: r.agente.id, nombre: r.agente.nombre },
+        {
+          ...(para ? { para } : {}),
+          ...(de ? { de } : {}),
+          ...(fase ? { fase } : {}),
+          ...(context.req.query("asunto")?.trim()
+            ? { asunto: context.req.query("asunto")?.trim() }
+            : {}),
+          ...(desde ? { desde } : {}),
+          limit,
+        },
+      )
+      .catch(() => []);
+    const nombres = new Map<string, string>();
+    for (const a of await store.listarAgentes().catch(() => []))
+      nombres.set(a.id, a.nombre);
+    return context.json({
+      tareas: docs.map((t) => {
+        const f = esFaseV2(t.fase) ? t.fase : t.estado;
+        return {
+          id: t.id,
+          de: t.de,
+          de_nombre: nombres.get(t.de) ?? t.de,
+          para: t.para,
+          para_nombre: nombres.get(t.para) ?? t.para,
+          asunto: t.asunto ?? null,
+          fase: f,
+          estado: f,
+          prioridad: t.prioridad ?? "normal",
+          vence: t.vence ?? null,
+          ronda: t.ronda ?? 0,
+          turno: t.turno ?? null,
+          turno_ext: t.turno_ext ?? null,
+          destino: t.destino ?? null,
+          ext: t.ext ?? null,
+          cc: t.cc ?? [],
+          relacionado_con: t.relacionado_con ?? null,
+          creada: t.creada,
+          terminada: t.terminada ?? null,
+          archivada: t.archivada === true,
+          archivada_en: t.archivada_en ?? null,
+        };
+      }),
+    });
+  });
+
+  // Mi bandeja: por defecto solo trabajo activo según mi rol; cc no es trabajo.
+  // ?historial=1 devuelve las 50 últimas cerradas (compatibilidad).
   routes.get("/api/canal/bandeja/mias", async (context) => {
     const r = await agenteDe(context.req.raw);
     if ("res" in r) return r.res;
+    const historial =
+      context.req.query("historial") === "1" ||
+      context.req.query("historial") === "true";
     const tareas = await store
-      .mias(r.agente.id, r.agente.nombre)
+      .mias(r.agente.id, r.agente.nombre, historial)
       .catch(() => []);
     const nombres = new Map<string, string>();
     for (const a of await store.listarAgentes().catch(() => []))
@@ -448,38 +831,344 @@ export function createCanalRoutes(options: {
     return context.json({
       // tarea SIEMPRE (aunque esté cerrada): quien solo lee `tarea` nunca ve vacío;
       // resumen/por/terminada solo en cerrados. Aditivo, sin romper clientes.
-      tareas: tareas.map((t) => ({
-        id: t.id,
-        de: nombres.get(t.de) ?? t.de,
-        estado: t.estado,
-        creada: t.creada,
-        tarea: (t.tarea ?? "").slice(0, 2000),
-        ...(t.ext ? { ext: t.ext } : {}),
-        ...(t.firma ? { firma: t.firma } : {}),
-        ...(t.estado === "listo" || t.estado === "error"
-          ? {
-              resumen: t.resumen ?? "",
-              por: t.por ?? null,
-              terminada: t.terminada ?? null,
-            }
-          : {}),
-      })),
+      tareas: tareas.map((t) => {
+        const fase = esFaseV2(t.fase) ? t.fase : t.estado;
+        const cerrada =
+          t.estado === "listo" ||
+          t.estado === "error" ||
+          fase === "terminada" ||
+          fase === "verificada" ||
+          fase === "error";
+        return {
+          id: t.id,
+          de: nombres.get(t.de) ?? t.de,
+          para: nombres.get(t.para) ?? t.para,
+          estado: t.estado,
+          fase,
+          creada: t.creada,
+          tarea: (t.tarea ?? "").slice(0, 2000),
+          ...(t.asunto ? { asunto: t.asunto } : {}),
+          ...(t.prioridad ? { prioridad: t.prioridad } : {}),
+          ...(t.vence !== undefined ? { vence: t.vence } : {}),
+          ...(t.ronda !== undefined ? { ronda: t.ronda } : {}),
+          ...(t.turno !== undefined ? { turno: t.turno } : {}),
+          ...(t.ext ? { ext: t.ext } : {}),
+          ...(t.firma ? { firma: t.firma } : {}),
+          ...(cerrada
+            ? {
+                resumen: t.resumen ?? "",
+                por: t.por ?? null,
+                terminada: t.terminada ?? null,
+              }
+            : {}),
+        };
+      }),
     });
   });
 
-  // Consultar un hilo (solo si soy parte: lo envié o va para mí; si no, 404 igual).
+  // Consultar un hilo (solo si soy parte: de, para o cc; si no, 404 igual).
   routes.get("/api/canal/tareas/:id", async (context) => {
     const r = await agenteDe(context.req.raw);
     if ("res" in r) return r.res;
     const id = context.req.param("id");
-    if (!ID_RE.test(id) && !/^c-[a-z0-9-]+$/.test(id))
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
     const hall = await store.leerTarea(id).catch(() => null);
-    if (!hall || (hall.doc.de !== r.agente.id && hall.doc.para !== r.agente.id))
+    const esParte =
+      !!hall &&
+      (hall.doc.de === r.agente.id ||
+        hall.doc.para === r.agente.id ||
+        (hall.doc.cc ?? []).some((c) => c.para === r.agente.id));
+    if (!hall || !esParte)
       return context.json({ error: "No existe esa delegación." }, 404);
+    if (context.req.query("formato") === "bloques") {
+      const revisiones = await store.revisiones(id).catch(() => []);
+      return context.json(armarBloques(hall.doc, revisiones));
+    }
     // Siempre el documento completo: el resumen {id,estado} era para polling
     // ciego y fue lo que mostraba hilos "vacíos" al abrir pendientes.
     return context.json({ ...hall.doc, fase: hall.fase });
+  });
+
+  // Revisiones A2A v2: append-only en canal_revisiones + transición de fase.
+  routes.post("/api/canal/tareas/:id/revisiones", async (context) => {
+    const r = await agenteDe(context.req.raw);
+    if ("res" in r) return r.res;
+    const yo = r.agente;
+    const id = context.req.param("id");
+    if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
+      return context.json({ error: "id inválido." }, 400);
+    const hall = await store.leerTarea(id).catch(() => null);
+    if (!hall)
+      return context.json({ error: "No existe esa delegación." }, 404);
+    const doc = hall.doc;
+    const esDe = doc.de === yo.id || doc.de === yo.nombre;
+    const esPara = doc.para === yo.id || doc.para === yo.nombre;
+    const esCc = (doc.cc ?? []).some(
+      (c) => c.para === yo.id || c.para === yo.nombre,
+    );
+    if (!esDe && !esPara && !esCc)
+      return context.json({ error: "No eres parte de este hilo." }, 403);
+    if (esCc && !esDe && !esPara)
+      return context.json(
+        { error: "cc es solo lectura; no puede escribir." },
+        403,
+      );
+    const body = (await context.req.json().catch(() => null)) as {
+      resumen?: unknown;
+      adjuntos?: unknown;
+      firma?: unknown;
+      tipo?: unknown;
+      veredicto?: unknown;
+      resultado?: unknown;
+      estado?: unknown;
+      verificar?: unknown;
+    } | null;
+    const resumen =
+      typeof body?.resumen === "string" ? body.resumen.trim() : "";
+    if (!resumen || resumen.length > 8000)
+      return context.json({ error: "resumen requerido (1-8000)." }, 400);
+    let adjuntosRev: AdjuntoV2[] | undefined;
+    if (body?.adjuntos !== undefined) {
+      const pa = parseAdjuntosV2(body.adjuntos);
+      if ("error" in pa) return context.json({ error: pa.error }, 400);
+      if (pa.adjuntos.length) adjuntosRev = adjuntosFijos(pa.adjuntos);
+    }
+    const tipoPedidoRaw = [body?.tipo, body?.veredicto, body?.resultado, body?.estado].find(
+      (v) => typeof v === "string" && v.trim(),
+    );
+    const tipoPedido =
+      typeof tipoPedidoRaw === "string"
+        ? tipoPedidoRaw.trim().toLowerCase()
+        : "";
+    if (esPara && !esDe && (tipoPedido === "verificacion" || tipoPedido === "verificada" || tipoPedido === "fix-pedido"))
+      return context.json(
+        { error: "para no puede verificar ni pedir fix; eso es de de." },
+        403,
+      );
+    if (esDe && !esPara && (tipoPedido === "entrega" || tipoPedido === "fix-entrega"))
+      return context.json(
+        { error: "de no puede entregar; eso es de para." },
+        403,
+      );
+    const faseActual = faseV2De(doc);
+    const archivada =
+      hall.fase === "papelera" || doc.archivada === true;
+    if (
+      archivada ||
+      faseActual === "terminada" ||
+      faseActual === "verificada" ||
+      faseActual === "error"
+    )
+      return context.json({ error: "La tarea ya está cerrada." }, 409);
+    let tipo: TipoRevision;
+    if (esPara && !esDe) {
+      if (faseActual === "pendiente") tipo = "entrega";
+      else if (faseActual === "fix") tipo = "fix-entrega";
+      else
+        return context.json(
+          { error: `Transición inválida para para en fase ${faseActual}.` },
+          409,
+        );
+      if (
+        tipoPedido &&
+        tipoPedido !== tipo &&
+        !(tipo === "fix-entrega" && tipoPedido === "fix")
+      )
+        return context.json(
+          { error: "tipo no corresponde a la transición." },
+          409,
+        );
+    } else if (esDe) {
+      let sel = tipoPedido;
+      if (body?.verificar === true && !sel) sel = "verificacion";
+      if (sel === "fix-pedido" || sel === "fix") tipo = "fix-pedido";
+      else if (
+        sel === "verificacion" ||
+        sel === "verificada" ||
+        sel === "verificar" ||
+        sel === "ok" ||
+        sel === "tarea_lista"
+      )
+        tipo = "verificacion";
+      else if (!sel)
+        return context.json(
+          { error: "tipo requerido (fix-pedido o verificacion)." },
+          400,
+        );
+      else
+        return context.json(
+          { error: "tipo inválido (fix-pedido o verificacion)." },
+          400,
+        );
+      if (faseActual !== "revision")
+        return context.json(
+          { error: `Solo de puede revisar en fase revision (actual ${faseActual}).` },
+          409,
+        );
+    } else {
+      return context.json({ error: "No autorizado." }, 403);
+    }
+    const revs = await store.revisiones(id).catch(() => []);
+    const rondaActual = revs.reduce(
+      (max, x) => Math.max(max, Number(x.ronda) || 0),
+      Number(doc.ronda) || 0,
+    );
+    const ronda =
+      tipo === "entrega" || tipo === "fix-entrega"
+        ? rondaActual + 1
+        : Math.max(rondaActual, 1);
+    let firmaGuardada: FirmaVerificada | Firma | null = null;
+    if (extensiones) {
+      const pf = parseFirmaObjeto(body?.firma);
+      if ("error" in pf) return context.json({ error: pf.error }, 400);
+      const firma = pf.firma;
+      if (!firmaVigente(firma))
+        return context.json(
+          { error: "firma vencida (ts fuera de ventana)." },
+          400,
+        );
+      const canon = canonRevision({
+        de: yo.nombre,
+        firma,
+        id,
+        tipo,
+        ronda,
+        resumen,
+        adjuntos: adjuntosRev ?? [],
+      });
+      const vf = verificarFirma(extensiones, yo, firma, canon);
+      if (!vf.ok) return context.json({ error: vf.error }, 403);
+      const nk = `${yo.id}:${firma.agente}:${firma.nonce}`;
+      if (nonceUsado(nk))
+        return context.json({ error: "firma repetida (nonce)." }, 409);
+      guardarNonce(nk, Date.parse(firma.ts) + VENTANA_FIRMA_MS);
+      firmaGuardada = { ...firma, verificado: true };
+    } else if (body?.firma !== undefined && body.firma !== null) {
+      const pf = parseFirmaObjeto(body.firma);
+      if ("error" in pf) return context.json({ error: pf.error }, 400);
+      firmaGuardada = pf.firma;
+    }
+    const rec: Revision = {
+      id: nuevoId(),
+      ronda,
+      tipo,
+      por: yo.id,
+      en: new Date().toISOString(),
+      resumen,
+      ...(adjuntosRev?.length ? { adjuntos: adjuntosRev } : {}),
+      ...(firmaGuardada ? { firma: firmaGuardada } : {}),
+    };
+    const nuevaFase: FaseV2 =
+      tipo === "fix-pedido"
+        ? "fix"
+        : tipo === "verificacion"
+          ? "terminada"
+          : "revision";
+    const nuevoTurno =
+      tipo === "fix-pedido"
+        ? doc.para
+        : tipo === "verificacion"
+          ? null
+          : doc.de;
+    const ahora = rec.en;
+    const docNuevo: DocTarea = {
+      ...doc,
+      fase: nuevaFase,
+      turno: nuevoTurno,
+      ronda,
+      ...(tipo === "verificacion"
+        ? {
+            estado: "terminada",
+            verificado_por: yo.id,
+            verificada_en: ahora,
+            terminada: ahora,
+            archivada: true,
+            archivada_en: ahora,
+          }
+        : { estado: "pendiente" }),
+    };
+    const revOk = await store
+      .agregarRevision(id, rec)
+      .catch(() => false);
+    if (!revOk)
+      return context.json({ error: "No se pudo guardar la revisión." }, 500);
+    const updOk = await store.guardarTarea(docNuevo).catch(() => false);
+    if (!updOk)
+      return context.json({ error: "No se pudo actualizar la tarea." }, 500);
+    if (tipo === "verificacion") {
+      const arch = await store
+        .archivarTarea(id, yo.id, null)
+        .catch(() => "no" as const);
+      if (arch !== "ok")
+        return context.json(
+          { error: "No se pudo archivar la tarea terminada." },
+          500,
+        );
+    }
+    const deNombre = await nombreDe(doc.de);
+    const paraNombre = await nombreDe(doc.para);
+    const firmaAgente =
+      firmaGuardada && "agente" in firmaGuardada
+        ? firmaGuardada.agente
+        : (doc.firma?.agente ?? null);
+    const datosEvento = {
+      id,
+      de: deNombre,
+      para: paraNombre,
+      estado: nuevaFase,
+      fase: nuevaFase,
+      destino: doc.destino ?? null,
+      ext: doc.ext ?? null,
+      firma: firmaAgente,
+      ronda,
+      asunto: doc.asunto ?? null,
+      prioridad: doc.prioridad ?? null,
+      vence: doc.vence ?? null,
+    };
+    if (tipo === "entrega")
+      notificarRol(
+        { id: doc.de, nombre: deNombre },
+        "tarea_revision",
+        datosEvento,
+      );
+    else if (tipo === "fix-entrega")
+      notificarRol(
+        { id: doc.de, nombre: deNombre },
+        "tarea_fix_revision",
+        datosEvento,
+      );
+    else if (tipo === "fix-pedido")
+      notificarRol(
+        { id: doc.para, nombre: paraNombre },
+        "tarea_fix",
+        datosEvento,
+        doc.ext ?? null,
+      );
+    else
+      notificarRol(
+        { id: doc.para, nombre: paraNombre },
+        "tarea_terminada",
+        datosEvento,
+        doc.ext ?? null,
+      );
+    auditar({
+      tipo: tipo === "verificacion" ? "cerrada" : "enviada",
+      objetivo: id,
+      extra: { revision: tipo, ronda, fase: nuevaFase },
+    });
+    return context.json(
+      {
+        id,
+        tipo,
+        ronda,
+        fase: nuevaFase,
+        estado: nuevaFase,
+        turno: nuevoTurno,
+        revision: rec,
+      },
+      200,
+    );
   });
 
   // Cerrar: solo el destinatario puede cerrar lo que va para él; queda firmado `por`.
@@ -559,26 +1248,27 @@ export function createCanalRoutes(options: {
       const deNombre =
         remitente?.nombre ??
         (esGrokbot(remitenteDoc) ? GROKBOT_NOMBRE : remitenteDoc);
-      const deEsGrokbot =
-        esGrokbot(remitenteDoc) ||
-        (remitente
-          ? esGrokbot(remitente.id) || esGrokbot(remitente.nombre)
-          : false);
-      if (deEsGrokbot) {
-        dispararWebhookGrokbot(
-          {
-            id,
-            evento: "tarea_terminada",
-            de: deNombre,
-            para: r.agente.nombre,
-            estado,
-            destino: hall.doc.destino || null,
-            ...(hall.doc.ext ? { ext: hall.doc.ext } : {}),
-            ...(hall.doc.firma ? { firma: hall.doc.firma.agente } : {}),
-          },
-          options.webhook,
-        );
-      }
+      notificarRol(
+        {
+          id: remitente?.id ?? remitenteDoc,
+          nombre: deNombre,
+        },
+        "tarea_terminada",
+        {
+          id,
+          de: deNombre,
+          para: r.agente.nombre,
+          estado,
+          destino: hall.doc.destino || null,
+          ext: hall.doc.ext ?? null,
+          firma: hall.doc.firma?.agente ?? null,
+          ronda: null,
+          asunto: hall.doc.asunto ?? null,
+          prioridad: hall.doc.prioridad ?? null,
+          vence: hall.doc.vence ?? null,
+        },
+        hall.doc.ext ?? null,
+      );
     }
 
     // El destinatario confirma y valida: si dice confirma_adjuntos=true, los
@@ -868,6 +1558,24 @@ export function createCanalRoutes(options: {
       );
     }
   });
+
+  // Metadatos de roles para saber si un destino está vivo (última actividad).
+  const metadataRoles = async (context: Context) => {
+    context.header("cache-control", "no-store");
+    const filas = await store.rolesActividad().catch(() => []);
+    return context.json({
+      roles: filas.map(({ agente, ultima_actividad, ultima_fase }) => ({
+        id: agente.id,
+        nombre: agente.nombre,
+        ...(agente.descripcion ? { descripcion: agente.descripcion } : {}),
+        ...(agente.clavePublica ? { clavePublica: agente.clavePublica } : {}),
+        ultima_actividad,
+        ultima_fase,
+      })),
+    });
+  };
+  routes.get("/api/canal/roles", metadataRoles);
+  routes.get("/api/canal/agentes", metadataRoles);
 
   // Telaraña: solo metadatos (nombres, estados, tiempos). Sin contenido de tareas.
   routes.get("/api/canal/telarana", async (context) => {

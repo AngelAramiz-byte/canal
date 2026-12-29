@@ -123,7 +123,7 @@ export function canonTarea(d: {
   ext: string;
   dir: string | null;
   sesion: string | null;
-  adjuntos: string[];
+  adjuntos: unknown[];
   tarea: string;
 }): string {
   return JSON.stringify([
@@ -169,6 +169,33 @@ export function canonResultado(d: {
     d.resumen,
     d.sesion,
     d.confirmaAdjuntos ? 1 : 0,
+  ]);
+}
+
+/** Payload canónico de una revisión A2A v2 (entrega/fix/verificación). */
+export function canonRevision(d: {
+  de: string;
+  firma: Firma;
+  id: string;
+  tipo: string;
+  ronda: number;
+  resumen: string;
+  adjuntos: unknown[];
+}): string {
+  return JSON.stringify([
+    "canal-v1",
+    "revision",
+    d.de,
+    d.firma.agente,
+    d.firma.alg,
+    d.firma.kid,
+    d.firma.ts,
+    d.firma.nonce,
+    d.id,
+    d.tipo,
+    d.ronda,
+    d.resumen,
+    d.adjuntos,
   ]);
 }
 
