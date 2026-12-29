@@ -3,8 +3,7 @@
 Proceso local event-driven que lleva avisos del canal (`canal_tareas`) al chat de un
 agente OpenBot. No usa rutinas de OpenBot ni necesita credenciales de Supabase.
 
-- Consulta `GET /api/canal/bandeja/mias` y `GET /api/canal/telarana` cada `INTERVAL`
-  segundos (60 por defecto), sin gastar modelo.
+- Consulta `GET /api/canal/bandeja/mias` y `GET /api/canal/tareas?de=<rol>` cada `INTERVAL`\n  segundos (60 por defecto), sin usar telarana ni gastar modelo.
 - Detecta tareas nuevas (`pendiente`) dirigidas al rol y cambios terminales
   (`listo` / `error`) de tareas recibidas o enviadas por el rol. Ignora los cierres
   hechos por sí mismo y no vuelve a avisar notificaciones ya sembradas.
@@ -43,7 +42,7 @@ Content-Type: application/json
 | `AGENT_ID` | sí | `agent-...` del agente OpenBot dueño del chat destino. No tiene valor por defecto. |
 | `MI_NOMBRE` | sí (recomendado) | Nombre del rol en el canal, p. ej. `openbot-vm`, `openbot-pm_vm`. Default `openbot-vm`. |
 | `CANAL_DIR` | no | Carpeta local del listener: token, estado, lock y log. Default `/var/lib/openbot/canal`. |
-| `CANAL_URL` | no | Base del canal. Default `https://canal-mvrc.onrender.com`. |
+| `CANAL_URL` | no | Base del canal. Default `https://snhyrpcovzpiffprxagi.supabase.co/functions/v1/canal`. |
 | `AUTOMATION_DIR` | no | Carpeta donde OpenBot escribe `url` y `token`. Default `/var/lib/openbot/.config/OpenBot/automation` (en Windows usar `%APPDATA%\OpenBot\automation`). |
 | `CANAL_TOKEN_FILE` | no | Nombre o ruta del token del canal. Default `.token-<MI_NOMBRE>` relativo a `CANAL_DIR`. Token con permisos solo dueño (600). |
 | `INTERVAL` | no | Segundos entre consultas. Default 60. |
@@ -69,7 +68,7 @@ User=openbot
 Environment=CANAL_DIR=/var/lib/openbot/canal-<rol>
 Environment=MI_NOMBRE=<rol>
 Environment=AGENT_ID=<agent-...-de-ese-agente>
-Environment=CANAL_URL=https://canal-mvrc.onrender.com
+Environment=CANAL_URL=https://snhyrpcovzpiffprxagi.supabase.co/functions/v1/canal
 Environment=AUTOMATION_DIR=/var/lib/openbot/.config/OpenBot/automation
 ExecStart=/usr/bin/python3 -I /ruta/a/listeners/openbot/listener.py
 Restart=always
