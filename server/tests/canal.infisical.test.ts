@@ -11,7 +11,11 @@ describe("infisical: orden env â†’ nube â†’ error", () => {
     const sec = await cargarSecretos(
       env({ CANAL_BOOTSTRAP: "b", CANAL_DATABASE_URL: "postgresql://x" }),
     );
-    expect(sec).toMatchObject({ bootstrap: "b", databaseUrl: "postgresql://x", fuente: "env" });
+    expect(sec).toMatchObject({
+      bootstrap: "b",
+      databaseUrl: "postgresql://x",
+      fuente: "env",
+    });
   });
 
   test("sin nada: error claro", async () => {
@@ -33,6 +37,7 @@ describe("infisical: orden env â†’ nube â†’ error", () => {
           secrets: [
             { secretKey: "CANAL_BOOTSTRAP", secretValue: "nb" },
             { secretKey: "CANAL_DATABASE_URL", secretValue: "nd" },
+            { secretKey: "CANAL_EXTENSIONES", secretValue: '{"roles":{}}' },
           ],
         });
       throw new Error(`inesperado: ${u} ${JSON.stringify(init?.body)}`);
@@ -44,7 +49,12 @@ describe("infisical: orden env â†’ nube â†’ error", () => {
         INFISICAL_PROJECT_ID: "p",
       });
       const s1 = await cargarSecretos(e);
-      expect(s1).toMatchObject({ bootstrap: "nb", databaseUrl: "nd", fuente: "infisical" });
+      expect(s1).toMatchObject({
+        bootstrap: "nb",
+        databaseUrl: "nd",
+        fuente: "infisical",
+      });
+      expect(s1.vars?.CANAL_EXTENSIONES).toBe('{"roles":{}}');
       const s2 = await cargarSecretos(e);
       expect(s2).toEqual(s1);
       expect(llamadas).toBe(2); // login + lectura; la segunda va al cachÃ©

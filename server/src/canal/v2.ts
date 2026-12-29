@@ -1,4 +1,4 @@
-import type { Firma, FirmaVerificada } from "./extensiones";
+import type { Firma, FirmaVerificada } from "./extensiones.ts";
 
 /** Formato de hilo A2A v2 (aditivo, opt-in). */
 
@@ -48,8 +48,7 @@ export type Revision = {
 
 export function esFaseV2(valor: unknown): valor is FaseV2 {
   return (
-    typeof valor === "string" &&
-    (FASES_V2 as readonly string[]).includes(valor)
+    typeof valor === "string" && (FASES_V2 as readonly string[]).includes(valor)
   );
 }
 
@@ -133,6 +132,8 @@ export function normalizarAdjunto(a: AdjuntoEntrada): AdjuntoV2 {
   return { nombre: a.nombre, url: a.url, sha256: a.sha256, mime: a.mime };
 }
 
-export function adjuntosFijos(adjuntos: AdjuntoEntrada[] | undefined): AdjuntoV2[] {
+export function adjuntosFijos(
+  adjuntos: AdjuntoEntrada[] | undefined,
+): AdjuntoV2[] {
   return (adjuntos ?? []).map(normalizarAdjunto);
 }

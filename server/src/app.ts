@@ -70,7 +70,9 @@ import {
 } from "./credentials";
 import type { Database } from "./db/client";
 import { withoutStatement } from "./db/query-failure";
+import { crearArchivosLocal } from "./canal/archivos-local";
 import { createCanalRoutes } from "./canal/routes";
+import { ArchivoStore, defaultBandejaDir } from "./canal/store-archivo";
 import { createDelegacionesRoutes } from "./delegaciones/routes";
 import {
   createDeliveryRoutes,
@@ -1369,6 +1371,14 @@ export function createApp(
     createCanalRoutes({
       bootstrap: process.env.CANAL_BOOTSTRAP,
       databaseUrl: process.env.CANAL_DATABASE_URL,
+      ...(process.env.CANAL_DATABASE_URL?.trim()
+        ? {}
+        : { store: new ArchivoStore(defaultBandejaDir()) }),
+      supabaseUrl: process.env.SUPABASE_URL,
+      supabaseServiceKey:
+        process.env.SUPABASE_SERVICE_ROLE_KEY ??
+        process.env.SUPABASE_SERVICE_KEY,
+      archivosLocal: crearArchivosLocal(`${defaultBandejaDir()}/archivos`),
       audit: auditStore
         ? (evento) =>
             void recordAuditEvent(auditStore, {

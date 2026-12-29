@@ -1,0 +1,9 @@
+{
+  "imports": {
+    "hono": "npm:hono@4.13.4",
+    "postgres": "npm:postgres@3.4.9"
+  },
+  "compilerOptions": {
+    "strict": true
+  }
+}

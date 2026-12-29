@@ -1,19 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { join } from "node:path";
 import postgres from "postgres";
 
 /**
- * Archivos del canal: los bytes van a Supabase Storage (o disco en local), y en
- * `canal_tareas.adjuntos` solo viajan referencias `{id, nombre, bytes, sha256}`.
- * Supabase free: 1 GB de storage y 50 MB por archivo; aquÃ­ el tope es 100 MB y
- * se avisa. Auth: token de agente; descarga con URL firmada de 60 s.
+ * Archivos del canal: los bytes van a Supabase Storage (o al driver local
+ * inyectado en dev/tests), y en `canal_tareas.adjuntos` solo viajan
+ * referencias `{id, nombre, bytes, sha256}`. Sin node:fs para que el módulo
+ * cargue en Supabase Edge. Auth: token de agente; descarga con URL firmada 60 s.
  */
 
 export type Adjunto = {
@@ -24,15 +16,24 @@ export type Adjunto = {
   tipo: string | null;
 };
 
+export type ArchivosLocal = {
+  escribir(nombre: string, bytes: Uint8Array): Promise<void> | void;
+  leer(nombre: string): Promise<Uint8Array> | Uint8Array;
+  existe(nombre: string): boolean | Promise<boolean>;
+  borrar(nombre: string): Promise<void> | void;
+  ruta?(nombre: string): string;
+};
+
 export type ArchivosCfg = {
   url?: string; // https://<ref>.supabase.co
   serviceKey?: string; // service_role
   bucket?: string; // canal
-  dir?: string; // local (dev)
+  local?: ArchivosLocal; // dev/tests (Edge no lo usa)
   databaseUrl?: string;
+  maxBytes?: number; // tope por archivo (Edge recomienda 10 MB)
 };
 
-const MAX_BYTES = 100 * 1024 * 1024;
+const MAX_BYTES_DEFAULT = 100 * 1024 * 1024;
 
 function nombreSeguro(n: string): string {
   const base = n.split(/[\\/]/).pop() ?? "archivo";
@@ -42,7 +43,7 @@ function nombreSeguro(n: string): string {
 export function crearArchivos(cfg: ArchivosCfg) {
   const bucket = cfg.bucket?.trim() || "canal";
   const remoto = !!(cfg.url && cfg.serviceKey);
-  const dir = cfg.dir ?? "";
+  const maxBytes = cfg.maxBytes ?? MAX_BYTES_DEFAULT;
   let db: ReturnType<typeof postgres> | null = null;
   const con = () => {
     if (!db) {
@@ -63,10 +64,10 @@ export function crearArchivos(cfg: ArchivosCfg) {
     tipo: string | null,
     agenteId: string,
   ): Promise<Adjunto> {
-    if (bytes.byteLength === 0) throw new Error("archivo vacÃ­o");
-    if (bytes.byteLength > MAX_BYTES)
+    if (bytes.byteLength === 0) throw new Error("archivo vacío");
+    if (bytes.byteLength > maxBytes)
       throw new Error(
-        `archivo demasiado grande (${Math.round(bytes.byteLength / 1048576)} MB); tope 100 MB`,
+        `archivo demasiado grande (${Math.round(bytes.byteLength / 1048576)} MB); tope ${Math.round(maxBytes / 1048576)} MB`,
       );
     const safe = nombreSeguro(nombre);
     const id = randomUUID();
@@ -93,8 +94,8 @@ export function crearArchivos(cfg: ArchivosCfg) {
         throw new Error(`storage ${r.status}: ${detalle}`);
       }
     } else {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, `${id}-${safe}`), bytes);
+      if (!cfg.local) throw new Error("archivos locales no configurados");
+      await cfg.local.escribir(`${id}-${safe}`, bytes);
     }
 
     const adj: Adjunto = {
@@ -158,8 +159,10 @@ export function crearArchivos(cfg: ArchivosCfg) {
       };
     }
 
-    const local = join(dir, `${r.id}-${r.nombre}`);
-    if (!existsSync(local)) throw new Error("archivo ausente en disco");
+    if (!cfg.local) throw new Error("archivos locales no configurados");
+    const archivo = `${r.id}-${r.nombre}`;
+    if (!(await cfg.local.existe(archivo)))
+      throw new Error("archivo ausente en disco");
     return {
       adj: {
         id: r.id,
@@ -168,7 +171,7 @@ export function crearArchivos(cfg: ArchivosCfg) {
         sha256: r.sha256,
         tipo: r.tipo,
       },
-      url: `file://${local}`,
+      url: `file://${cfg.local.ruta?.(archivo) ?? archivo}`,
     };
   }
 
@@ -189,9 +192,9 @@ export function crearArchivos(cfg: ArchivosCfg) {
         }
       | undefined;
     if (!r) throw new Error("no existe ese archivo");
-    const local = join(dir, `${r.id}-${r.nombre}`);
+    if (!cfg.local) throw new Error("archivos locales no configurados");
     return {
-      datos: readFileSync(local),
+      datos: await cfg.local.leer(`${r.id}-${r.nombre}`),
       adj: {
         id: r.id,
         nombre: r.nombre,
@@ -225,12 +228,8 @@ export function crearArchivos(cfg: ArchivosCfg) {
               signal: AbortSignal.timeout(20_000),
             },
           );
-        } else {
-          try {
-            rmSync(join(dir, r.bucket_path.split("/").pop() ?? ""), {
-              force: true,
-            });
-          } catch {}
+        } else if (cfg.local) {
+          await cfg.local.borrar(r.bucket_path.split("/").pop() ?? "");
         }
         await sql`delete from canal_archivos where id = ${r.id}::uuid`;
         n += 1;
@@ -259,19 +258,15 @@ export function crearArchivos(cfg: ArchivosCfg) {
       );
       if (!d.ok && d.status !== 404)
         throw new Error(`storage delete ${d.status}`);
-    } else {
-      try {
-        rmSync(join(dir, r.bucket_path.split("/").pop() ?? ""), {
-          force: true,
-        });
-      } catch {}
+    } else if (cfg.local) {
+      await cfg.local.borrar(r.bucket_path.split("/").pop() ?? "");
     }
     await sql`delete from canal_archivos where id = ${id}::uuid`;
     return true;
   }
 
   async function estado(): Promise<"ok" | "error" | "sin-config"> {
-    if (!remoto) return dir ? "ok" : "sin-config";
+    if (!remoto) return cfg.local ? "ok" : "sin-config";
     try {
       const r = await fetch(`${cfg.url}/storage/v1/bucket/${bucket}`, {
         headers: {
@@ -295,7 +290,7 @@ export function crearArchivos(cfg: ArchivosCfg) {
     estado,
     remoto,
     bucket,
-    MAX_BYTES,
+    MAX_BYTES: maxBytes,
   };
 }
 

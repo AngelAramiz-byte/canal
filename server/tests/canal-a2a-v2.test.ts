@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createCanalRoutes } from "../src/canal/routes";
+import { ArchivoStore } from "../src/canal/store-archivo";
 import {
   canonRevision,
   canonTarea,
@@ -32,7 +33,7 @@ function nuevaApp(
 ) {
   return createCanalRoutes({
     bootstrap: BOOT,
-    bandejaDir: dir,
+    store: new ArchivoStore(dir),
     ...(opts.extensiones ? { extensiones: opts.extensiones } : {}),
     webhook: {
       env: opts.env ?? {},
@@ -236,10 +237,34 @@ describe("canal A2A v2", () => {
     for (const malo of [
       { formato: "v2", para: "beta", tarea: "x" },
       { formato: "v2", para: "beta", tarea: "x", asunto: "no" },
-      { formato: "v2", para: "beta", tarea: "x", asunto: "valido", prioridad: "ya" },
-      { formato: "v2", para: "beta", tarea: "x", asunto: "valido", vence: "mañana" },
-      { formato: "v2", para: "beta", tarea: "x", asunto: "valido", cc: ["nadie"] },
-      { formato: "v2", para: "beta", tarea: "x", asunto: "valido", adjuntos: [{ nombre: "x" }] },
+      {
+        formato: "v2",
+        para: "beta",
+        tarea: "x",
+        asunto: "valido",
+        prioridad: "ya",
+      },
+      {
+        formato: "v2",
+        para: "beta",
+        tarea: "x",
+        asunto: "valido",
+        vence: "mañana",
+      },
+      {
+        formato: "v2",
+        para: "beta",
+        tarea: "x",
+        asunto: "valido",
+        cc: ["nadie"],
+      },
+      {
+        formato: "v2",
+        para: "beta",
+        tarea: "x",
+        asunto: "valido",
+        adjuntos: [{ nombre: "x" }],
+      },
     ]) {
       const r = await req(app, "POST", "/api/canal/tareas", malo, alfa.token);
       expect(r.status).toBe(400);
@@ -249,7 +274,8 @@ describe("canal A2A v2", () => {
   test("ciclo entrega -> fix-pedido -> fix-entrega -> verificacion solo por de, archivo y mias", async () => {
     const { app } = setup();
     const { alfa, beta, copia } = await staff(app, ["alfa", "beta", "copia"]);
-    const secreto = "-----BEGIN AGE ENCRYPTED FILE-----\nsecreto\n-----END AGE ENCRYPTED FILE-----";
+    const secreto =
+      "-----BEGIN AGE ENCRYPTED FILE-----\nsecreto\n-----END AGE ENCRYPTED FILE-----";
     const crea = await req(
       app,
       "POST",
@@ -292,7 +318,12 @@ describe("canal A2A v2", () => {
       {
         resumen: "primera entrega",
         adjuntos: [
-          { nombre: "a.txt", url: "https://x/a.txt", sha256: "1", mime: "text/plain" },
+          {
+            nombre: "a.txt",
+            url: "https://x/a.txt",
+            sha256: "1",
+            mime: "text/plain",
+          },
         ],
       },
       beta.token,
@@ -413,15 +444,8 @@ describe("canal A2A v2", () => {
     expect(bloques.revisiones[1].por).toBe(alfa.id);
     expect(bloques.encargo.secreto).toBe(secreto);
     expect(
-      (
-        await req(
-          app,
-          "GET",
-          `/api/canal/tareas/${id}`,
-          undefined,
-          alfa.token,
-        )
-      ).status,
+      (await req(app, "GET", `/api/canal/tareas/${id}`, undefined, alfa.token))
+        .status,
     ).toBe(200);
 
     // Cerrada: nuevas revisiones 409.
@@ -498,24 +522,20 @@ describe("canal A2A v2", () => {
 
     // de no entrega (403).
     expect(
-      (await post({ tipo: "entrega", resumen: "entrego yo" }, alfa.token)).status,
+      (await post({ tipo: "entrega", resumen: "entrego yo" }, alfa.token))
+        .status,
     ).toBe(403);
     // para no verifica (403).
     expect(
-      (
-        await post(
-          { tipo: "verificacion", resumen: "verifico yo" },
-          beta.token,
-        )
-      ).status,
+      (await post({ tipo: "verificacion", resumen: "verifico yo" }, beta.token))
+        .status,
     ).toBe(403);
     // cc y terceros no escriben (403); GET tercero 404.
     expect((await post({ resumen: "cc" }, copia.token)).status).toBe(403);
     expect((await post({ resumen: "ajeno" }, ajeno.token)).status).toBe(403);
     expect(
-      (
-        await req(app, "GET", `/api/canal/tareas/${id}`, undefined, ajeno.token)
-      ).status,
+      (await req(app, "GET", `/api/canal/tareas/${id}`, undefined, ajeno.token))
+        .status,
     ).toBe(404);
 
     // A en pendiente no puede pedir fix ni verificar (transición inválida 409).
@@ -600,7 +620,9 @@ describe("canal A2A v2", () => {
       (await listar(alfa.token, "?para=beta")).body.tareas.map((t) => t.id),
     ).toEqual([id1]);
     expect(
-      (await listar(alfa.token, "?de=alfa")).body.tareas.map((t) => t.id).sort(),
+      (await listar(alfa.token, "?de=alfa")).body.tareas
+        .map((t) => t.id)
+        .sort(),
     ).toEqual([id1, id2].sort());
     expect(
       (await listar(alfa.token, "?asunto=fixture")).body.tareas
@@ -610,16 +632,14 @@ describe("canal A2A v2", () => {
     expect(
       (await listar(alfa.token, "?fase=pendiente")).body.tareas.length,
     ).toBe(3);
-    expect(
-      (await listar(alfa.token, "?limit=1")).body.tareas.length,
-    ).toBe(1);
+    expect((await listar(alfa.token, "?limit=1")).body.tareas.length).toBe(1);
     expect(
       (await listar(alfa.token, "?desde=2999-01-01T00:00:00.000Z")).body.tareas
         .length,
     ).toBe(0);
-    expect(
-      (await listar(copia.token)).body.tareas.map((t) => t.id),
-    ).toEqual([id1]);
+    expect((await listar(copia.token)).body.tareas.map((t) => t.id)).toEqual([
+      id1,
+    ]);
     expect((await listar(alfa.token, "?fase=nope")).status).toBe(400);
     expect((await listar(alfa.token, "?desde=ayer")).status).toBe(400);
     expect((await listar(alfa.token, "?limit=abc")).status).toBe(400);
@@ -633,7 +653,10 @@ describe("canal A2A v2", () => {
       CANAL_WEBHOOKS: JSON.stringify({
         alfa: { url: "https://hook.example.invalid/alfa", token: "tok-alfa" },
         beta: { url: "https://hook.example.invalid/beta", token: "tok-beta" },
-        copia: { url: "https://hook.example.invalid/copia", token: "tok-copia" },
+        copia: {
+          url: "https://hook.example.invalid/copia",
+          token: "tok-copia",
+        },
       }),
     };
     const app = nuevaApp(dir, {
@@ -674,7 +697,10 @@ describe("canal A2A v2", () => {
     expect((nueva.init?.headers as Record<string, string>).Authorization).toBe(
       "Bearer tok-beta",
     );
-    const bodyNueva = JSON.parse(String(nueva.init?.body)) as Record<string, any>;
+    const bodyNueva = JSON.parse(String(nueva.init?.body)) as Record<
+      string,
+      any
+    >;
     expect(bodyNueva).toMatchObject({
       id,
       evento: "tarea_nueva",
@@ -692,11 +718,14 @@ describe("canal A2A v2", () => {
     expect(bodyNueva.resumen).toBeUndefined();
     expect(bodyNueva.secreto).toBeUndefined();
     const copiaCall = llamadas.find((l) => l.url.endsWith("/copia"))!;
-    const bodyCopia = JSON.parse(String(copiaCall.init?.body)) as Record<string, any>;
+    const bodyCopia = JSON.parse(String(copiaCall.init?.body)) as Record<
+      string,
+      any
+    >;
     expect(bodyCopia.evento).toBe("tarea_copia");
-    expect((copiaCall.init?.headers as Record<string, string>).Authorization).toBe(
-      "Bearer tok-copia",
-    );
+    expect(
+      (copiaCall.init?.headers as Record<string, string>).Authorization,
+    ).toBe("Bearer tok-copia");
     for (const l of llamadas) {
       const txt = String(l.init?.body ?? "");
       expect(txt).not.toContain("CONTENIDO_TAREA_SECRETA");
@@ -810,8 +839,14 @@ describe("canal A2A v2", () => {
     expect(crea2.status).toBe(202);
     await flush(700);
     expect(intentos.length).toBe(2);
-    const b1 = JSON.parse(String(intentos[0].init?.body)) as Record<string, any>;
-    const b2 = JSON.parse(String(intentos[1].init?.body)) as Record<string, any>;
+    const b1 = JSON.parse(String(intentos[0].init?.body)) as Record<
+      string,
+      any
+    >;
+    const b2 = JSON.parse(String(intentos[1].init?.body)) as Record<
+      string,
+      any
+    >;
     expect(b1.id_evento).toBe(b2.id_evento);
     expect(b1.evento).toBe("tarea_nueva");
     void copia;

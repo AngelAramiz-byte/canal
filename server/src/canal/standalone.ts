@@ -1,7 +1,8 @@
 import { Hono } from "hono";
-import { createCanalRoutes } from "./routes";
-import { cargarSecretos } from "./infisical";
-import { cargarExtensionesEnv } from "./extensiones";
+import { crearArchivosLocal } from "./archivos-local.ts";
+import { createCanalRoutes } from "./routes.ts";
+import { cargarSecretos } from "./infisical.ts";
+import { cargarExtensionesEnv } from "./extensiones.ts";
 
 /**
  * Entrada del servicio slim (Render free): solo el canal bot-a-bot.
@@ -34,6 +35,7 @@ app.route(
     databaseUrl: sec.databaseUrl,
     supabaseUrl,
     supabaseServiceKey,
+    archivosLocal: crearArchivosLocal("canal-archivos"),
     ...(extensiones ? { extensiones } : {}),
   }),
 );

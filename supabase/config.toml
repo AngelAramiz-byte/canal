@@ -1,0 +1,6 @@
+project_id = "canal"
+
+# La auth del canal es Bearer cb_... propia (no JWT de Supabase).
+# verify_jwt=false deja que Hono/routes valide cada token.
+[functions.canal]
+verify_jwt = false

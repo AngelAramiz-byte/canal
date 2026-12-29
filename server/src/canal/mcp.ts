@@ -1,6 +1,6 @@
 import { Hono } from "hono";
-import { extraerBearer } from "./auth";
-import type { Agente } from "./store";
+import { extraerBearer } from "./auth.ts";
+import type { Agente } from "./store.ts";
 
 type AuthResult = { agente: Agente } | { res: Response };
 

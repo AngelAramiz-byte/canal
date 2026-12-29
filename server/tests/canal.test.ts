@@ -3,11 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { createCanalRoutes } from "../src/canal/routes";
+import { ArchivoStore } from "../src/canal/store-archivo";
 
 const BOOT = "alta-de-prueba";
 
 function app(bandejaDir: string, bootstrap: string | null = BOOT) {
-  return createCanalRoutes({ bootstrap: bootstrap ?? undefined, bandejaDir });
+  return createCanalRoutes({
+    bootstrap: bootstrap ?? undefined,
+    store: new ArchivoStore(bandejaDir),
+  });
 }
 
 function req(

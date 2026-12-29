@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createCanalRoutes } from "../src/canal/routes";
+import { ArchivoStore } from "../src/canal/store-archivo";
 import {
   canonResultado,
   canonTarea,
@@ -46,7 +47,7 @@ function app(
   };
   return createCanalRoutes({
     bootstrap: BOOT,
-    bandejaDir: dir,
+    store: new ArchivoStore(dir),
     extensiones: config,
     webhook: {
       env,

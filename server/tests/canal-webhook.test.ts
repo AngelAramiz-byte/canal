@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { createCanalRoutes } from "../src/canal/routes";
+import { ArchivoStore } from "../src/canal/store-archivo";
 import {
   GROKBOT_ID,
   esGrokbot,
@@ -23,7 +24,7 @@ function app(
 ): ReturnType<typeof createCanalRoutes> {
   return createCanalRoutes({
     bootstrap: BOOT,
-    bandejaDir,
+    store: new ArchivoStore(bandejaDir),
     webhook,
   });
 }
@@ -369,16 +370,19 @@ describe("canal webhook grokbot", () => {
 
       // Timeout: fetch queda colgado hasta que AbortController aborta.
       let abortada = false;
-      const lento = app(join(dir, "timeout"), webhookSimulado([], {
-        timeoutMs: 10,
-        fetch: ((_url: string | URL | Request, init?: RequestInit) =>
-          new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => {
-              abortada = true;
-              reject(new DOMException("abortado", "AbortError"));
-            });
-          })) as typeof fetch,
-      }));
+      const lento = app(
+        join(dir, "timeout"),
+        webhookSimulado([], {
+          timeoutMs: 10,
+          fetch: ((_url: string | URL | Request, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                abortada = true;
+                reject(new DOMException("abortado", "AbortError"));
+              });
+            })) as typeof fetch,
+        }),
+      );
       const g2 = await registrar(lento, "grokbot");
       const o2 = await registrar(lento, "opencode");
       const crea2 = await req(
