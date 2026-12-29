@@ -3,11 +3,13 @@
 
 import argparse
 import datetime
+import http.server
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -58,6 +60,21 @@ class Config:
             self.interval = 300
         if self.interval <= 0:
             self.interval = 300
+        try:
+            self.webhook_port = int(val("WEBHOOK_PORT", "0"))
+        except ValueError:
+            self.webhook_port = 0
+        if self.webhook_port < 0 or self.webhook_port > 65535:
+            self.webhook_port = 0
+        self.webhook_host = val("WEBHOOK_HOST", "127.0.0.1")
+        self.webhook_token = val("WEBHOOK_TOKEN", "")
+        fallback_default = "900" if self.webhook_port > 0 else str(self.interval)
+        try:
+            self.fallback_interval = int(val("FALLBACK_INTERVAL", fallback_default))
+        except ValueError:
+            self.fallback_interval = 900 if self.webhook_port > 0 else self.interval
+        if self.fallback_interval <= 0:
+            self.fallback_interval = self.interval
         token_name = val("CANAL_TOKEN_FILE", f".token-{self.mi_nombre}")
         self.token_path = (
             token_name
@@ -328,6 +345,75 @@ def detect_events(cfg, token, received, tel_map, state, my_id):
         touch_seen(seen, tid, estado)
 
     return events
+
+
+def webhook_payload_to_event(cfg, token, state, payload):
+    """Convierte un webhook del canal en evento para el chat de OpenBot.
+
+    Deduplica contra `seen` y la cola; devuelve el evento agregado o None.
+    """
+    if not isinstance(payload, dict):
+        return None
+    tid = payload.get("id")
+    evento = payload.get("evento")
+    if not isinstance(tid, str) or not ID_RE.fullmatch(tid):
+        return None
+    if not isinstance(evento, str):
+        return None
+    para = payload.get("para") if isinstance(payload.get("para"), str) else "?"
+    de = payload.get("de") if isinstance(payload.get("de"), str) else "?"
+    estado_in = payload.get("estado") or payload.get("fase") or ""
+    extract = ""
+    if evento in ("tarea_nueva", "tarea_fix"):
+        if para != cfg.mi_nombre:
+            return None
+        estado = "pendiente" if evento == "tarea_nueva" else "fix"
+        ev = "nueva" if evento == "tarea_nueva" else "fix"
+        detail = fetch_detail(cfg, token, tid) or {}
+        extract = (
+            detail.get("tarea")
+            or detail.get("asunto")
+            or payload.get("asunto")
+            or ""
+        ) if evento == "tarea_nueva" else (
+            detail.get("asunto")
+            or detail.get("tarea")
+            or payload.get("asunto")
+            or ""
+        )
+        para = cfg.mi_nombre
+    elif evento in ("tarea_revision", "tarea_fix_revision"):
+        if de != cfg.mi_nombre:
+            return None
+        estado, ev = "revision", "revision"
+        detail = fetch_detail(cfg, token, tid) or {}
+        extract = detail.get("asunto") or detail.get("tarea") or payload.get("asunto") or ""
+        para = cfg.mi_nombre
+    elif evento == "tarea_terminada":
+        if de != cfg.mi_nombre:
+            return None
+        if estado_in not in ("listo", "error"):
+            return None
+        estado, ev = estado_in, estado_in
+        detail = fetch_detail(cfg, token, tid) or {}
+        extract = detail.get("resumen") or ""
+    else:
+        return None
+    prev = state["seen"].get(tid)
+    if estado == "pendiente":
+        if tid in state["seen"]:
+            return None
+    elif estado in ("fix", "revision"):
+        if prev == estado:
+            return None
+    elif prev == estado:
+        return None
+    ev_obj = make_event(tid, ev, estado, de, para, extract)
+    if any(q.get("clientMessageId") == ev_obj["clientMessageId"] for q in state["queue"]):
+        return None
+    touch_seen(state["seen"], tid, estado)
+    state["queue"].append(ev_obj)
+    return ev_obj
 
 
 def load_state(path):
@@ -605,6 +691,78 @@ def release_lock(lock):
             pass
 
 
+def deliver_pending(cfg):
+    state = load_state(cfg.state_path)
+    if state is None:
+        return
+    deliver_queue(cfg, state, False)
+    save_state(cfg, state)
+
+
+def make_webhook_handler(cfg, wake, state_lock):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _json(self, code, obj):
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path not in ("/webhook", "/"):
+                return self._json(404, {"error": "not found"})
+            if self.headers.get("Authorization", "") != "Bearer " + cfg.webhook_token:
+                return self._json(401, {"error": "unauthorized"})
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                return self._json(400, {"error": "payload invalido"})
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                return self._json(400, {"error": "json invalido"})
+            token = read_canal_token(cfg)
+            if not token:
+                return self._json(503, {"error": "sin token de canal"})
+            evento = None
+            with state_lock:
+                state = load_state(cfg.state_path)
+                if state is None:
+                    state = {
+                        "seen": {},
+                        "queue": [],
+                        "last_send_error": None,
+                        "last_source_error": None,
+                    }
+                ev = webhook_payload_to_event(cfg, token, state, payload)
+                if ev:
+                    save_state(cfg, state)
+                    evento = payload.get("evento")
+                    log(cfg, f"webhook evento={evento} id={payload.get('id')}")
+            if ev:
+                wake.set()
+            return self._json(200, {"ok": True})
+
+    return Handler
+
+
+def start_webhook_server(cfg, wake, state_lock):
+    handler = make_webhook_handler(cfg, wake, state_lock)
+    httpd = http.server.ThreadingHTTPServer((cfg.webhook_host, cfg.webhook_port), handler)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, name="canal-webhook", daemon=True)
+    thread.start()
+    log(cfg, f"webhook escuchando en {cfg.webhook_host}:{cfg.webhook_port}")
+    return httpd
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="un ciclo y sale")
@@ -619,6 +777,9 @@ def main(argv=None):
     if not cfg.agent_id:
         print("falta AGENT_ID (agent-... de OpenBot en este nodo)", file=sys.stderr)
         return 2
+    if cfg.webhook_port > 0 and not cfg.webhook_token:
+        print("WEBHOOK_PORT requiere WEBHOOK_TOKEN", file=sys.stderr)
+        return 2
 
     if args.dry_run:
         run_cycle(cfg, dry_run=True)
@@ -628,18 +789,56 @@ def main(argv=None):
     if lock is None:
         log(cfg, "otra instancia en ejecucion")
         return 1
+    httpd = None
+    wake = threading.Event()
+    state_lock = threading.Lock()
     try:
-        while True:
+        # Sembrado/sincronizacion inicial antes de aceptar webhooks.
+        try:
+            run_cycle(cfg, dry_run=False)
+        except Exception as err:
+            log(cfg, f"error inesperado: {type(err).__name__}: {err}")
+        if args.once:
+            return 0
+        if cfg.webhook_port > 0:
             try:
-                run_cycle(cfg, dry_run=False)
-            except Exception as err:
-                log(cfg, f"error inesperado: {type(err).__name__}: {err}")
-            if args.once:
-                break
-            time.sleep(cfg.interval)
+                httpd = start_webhook_server(cfg, wake, state_lock)
+            except OSError as err:
+                log(cfg, f"webhook no pudo abrir {cfg.webhook_host}:{cfg.webhook_port}: {err}")
+            last_poll = time.monotonic()
+            while True:
+                now = time.monotonic()
+                remaining = cfg.fallback_interval - (now - last_poll)
+                if remaining <= 0:
+                    try:
+                        run_cycle(cfg, dry_run=False)
+                    except Exception as err:
+                        log(cfg, f"error inesperado: {type(err).__name__}: {err}")
+                    last_poll = time.monotonic()
+                    continue
+                woke = wake.wait(timeout=remaining)
+                wake.clear()
+                if woke:
+                    try:
+                        deliver_pending(cfg)
+                    except Exception as err:
+                        log(cfg, f"error entregando webhook: {type(err).__name__}: {err}")
+        else:
+            while True:
+                try:
+                    run_cycle(cfg, dry_run=False)
+                except Exception as err:
+                    log(cfg, f"error inesperado: {type(err).__name__}: {err}")
+                time.sleep(cfg.interval)
     except KeyboardInterrupt:
         pass
     finally:
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+                httpd.server_close()
+            except Exception:
+                pass
         release_lock(lock)
     return 0
 
