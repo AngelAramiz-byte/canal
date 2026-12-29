@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -170,6 +171,167 @@ class EventosTest(unittest.TestCase):
                 self.cfg, "token", recibidas, tel, state, "id-propio"
             )
         self.assertEqual(segunda, [])
+
+
+class WebhookTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = listener.Config(
+            {
+                "CANAL_DIR": self.tmp.name,
+                "MI_NOMBRE": "openbot-pm_vm",
+                "AGENT_ID": "agent-1",
+                "WEBHOOK_PORT": "8794",
+                "WEBHOOK_TOKEN": "tok-webhook",
+            }
+        )
+
+    def test_config_webhook_y_fallback(self):
+        self.assertEqual(self.cfg.interval, 300)
+        self.assertEqual(self.cfg.webhook_port, 8794)
+        self.assertEqual(self.cfg.fallback_interval, 900)
+        sin = listener.Config(
+            {"CANAL_DIR": self.tmp.name, "MI_NOMBRE": "x", "AGENT_ID": "a"}
+        )
+        self.assertEqual(sin.webhook_port, 0)
+        self.assertEqual(sin.fallback_interval, 300)
+
+    def test_eventos_push_nueva_revision_resultado_y_dedupe(self):
+        state = {"seen": {}, "queue": []}
+        with mock.patch.object(
+            listener, "fetch_detail", return_value={"tarea": "haz algo", "asunto": "T"}
+        ):
+            ev = listener.webhook_payload_to_event(
+                self.cfg,
+                "cb-t",
+                state,
+                {
+                    "id": "c-n1",
+                    "evento": "tarea_nueva",
+                    "de": "orquestador",
+                    "para": "openbot-pm_vm",
+                    "estado": "pendiente",
+                },
+            )
+        self.assertEqual((ev["evento"], ev["estado"]), ("nueva", "pendiente"))
+        self.assertEqual(len(state["queue"]), 1)
+        with mock.patch.object(listener, "fetch_detail", return_value={}):
+            again = listener.webhook_payload_to_event(
+                self.cfg,
+                "cb-t",
+                state,
+                {
+                    "id": "c-n1",
+                    "evento": "tarea_nueva",
+                    "de": "orquestador",
+                    "para": "openbot-pm_vm",
+                },
+            )
+        self.assertIsNone(again)
+
+        with mock.patch.object(
+            listener, "fetch_detail", return_value={"resumen": "cerrado ok"}
+        ):
+            res = listener.webhook_payload_to_event(
+                self.cfg,
+                "cb-t",
+                state,
+                {
+                    "id": "c-r1",
+                    "evento": "tarea_terminada",
+                    "de": "openbot-pm_vm",
+                    "para": "grokbot",
+                    "estado": "listo",
+                },
+            )
+        self.assertEqual((res["evento"], res["estado"]), ("listo", "listo"))
+        self.assertIn("cerrado ok", res["text"])
+
+        with mock.patch.object(
+            listener, "fetch_detail", return_value={"asunto": "revisar fix"}
+        ):
+            rev = listener.webhook_payload_to_event(
+                self.cfg,
+                "cb-t",
+                state,
+                {
+                    "id": "c-v1",
+                    "evento": "tarea_revision",
+                    "de": "openbot-pm_vm",
+                    "para": "grokbot",
+                    "fase": "revision",
+                },
+            )
+        self.assertEqual((rev["evento"], rev["estado"]), ("revision", "revision"))
+
+        with mock.patch.object(listener, "fetch_detail", return_value={}):
+            ajeno = listener.webhook_payload_to_event(
+                self.cfg,
+                "cb-t",
+                state,
+                {
+                    "id": "c-x",
+                    "evento": "tarea_nueva",
+                    "de": "a",
+                    "para": "otro",
+                },
+            )
+        self.assertIsNone(ajeno)
+
+    def test_http_webhook_valida_token_y_despierta(self):
+        token_file = os.path.join(self.tmp.name, ".token-openbot-pm_vm")
+        with open(token_file, "w", encoding="utf-8") as fh:
+            fh.write("cb-token\n")
+        cfg = listener.Config(
+            {
+                "CANAL_DIR": self.tmp.name,
+                "MI_NOMBRE": "openbot-pm_vm",
+                "AGENT_ID": "agent-1",
+                "WEBHOOK_PORT": "0",
+                "WEBHOOK_TOKEN": "tok-webhook",
+            }
+        )
+        wake = __import__("threading").Event()
+        lock = __import__("threading").Lock()
+        with mock.patch.object(
+            listener, "fetch_detail", return_value={"tarea": "push"}
+        ):
+            httpd = listener.start_webhook_server(cfg, wake, lock)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        port = httpd.server_address[1]
+        url = f"http://127.0.0.1:{port}/webhook"
+        cuerpo = json.dumps(
+            {
+                "id": "c-h1",
+                "evento": "tarea_nueva",
+                "de": "orquestador",
+                "para": "openbot-pm_vm",
+                "estado": "pendiente",
+            }
+        ).encode("utf-8")
+        bad_status, _ = listener.http_request(
+            url,
+            {"Content-Type": "application/json"},
+            method="POST",
+            data=cuerpo,
+        )
+        self.assertEqual(bad_status, 401)
+        status, _ = listener.http_request(
+            url,
+            {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer tok-webhook",
+            },
+            method="POST",
+            data=cuerpo,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(wake.is_set())
+        state = listener.load_state(cfg.state_path)
+        self.assertEqual(len(state["queue"]), 1)
+        self.assertEqual(state["queue"][0]["id"], "c-h1")
 
 
 class EnvioTest(unittest.TestCase):

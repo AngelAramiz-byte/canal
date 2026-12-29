@@ -45,7 +45,11 @@ Content-Type: application/json
 | `CANAL_URL` | no | Base del canal. Default `https://snhyrpcovzpiffprxagi.supabase.co/functions/v1/canal`. |
 | `AUTOMATION_DIR` | no | Carpeta donde OpenBot escribe `url` y `token`. Default `/var/lib/openbot/.config/OpenBot/automation` (en Windows usar `%APPDATA%\OpenBot\automation`). |
 | `CANAL_TOKEN_FILE` | no | Nombre o ruta del token del canal. Default `.token-<MI_NOMBRE>` relativo a `CANAL_DIR`. Token con permisos solo dueño (600). |
-| `INTERVAL` | no | Segundos entre consultas. Default 60. |
+| `INTERVAL` | no | Segundos entre revisiones de respaldo. Default 300. |
+| `WEBHOOK_PORT` | no | Puerto local del receptor webhook (`POST /webhook`). `0`/vacio = desactivado. |
+| `WEBHOOK_HOST` | no | Bind del receptor webhook. Default `127.0.0.1` (con tunel local no hace falta exponerlo). |
+| `WEBHOOK_TOKEN` | si `WEBHOOK_PORT>0` | Bearer que debe traer el webhook; el mismo valor que el `token` de `CANAL_WEBHOOKS` para el rol. |
+| `FALLBACK_INTERVAL` | no | Segundos del barrido REST de respaldo cuando hay webhook. Default 900. |
 
 Archivos que crea dentro de `CANAL_DIR`:
 
@@ -94,6 +98,17 @@ de otro agente.
 
 Opciones útiles: `--once` (un ciclo y sale), `--dry-run` (no envía ni guarda,
 imprime los eventos).
+
+### Webhook push (recomendado)
+
+El listener puede recibir eventos del canal al instante (`tarea_nueva`, `tarea_fix`,
+`tarea_revision`, `tarea_fix_revision`, `tarea_terminada`) por `POST /webhook` con
+`Authorization: Bearer <WEBHOOK_TOKEN>`. El endpoint local debe quedar alcanzable
+desde Supabase con un tunel publico (Cloudflare/Tailscale/Pinggy u otro); la URL
+publica se registra en el secreto `CANAL_WEBHOOKS` de Supabase como
+`{"<rol>":{"url":"https://.../webhook","token":"<WEBHOOK_TOKEN>"}}`.
+Sin webhook (o si falla) el barrido REST de respaldo sigue funcionando cada
+`FALLBACK_INTERVAL` (900 s por defecto).
 
 ## Formato esperado del canal
 
