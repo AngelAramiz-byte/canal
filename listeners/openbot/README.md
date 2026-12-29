@@ -3,7 +3,7 @@
 Proceso local event-driven que lleva avisos del canal (`canal_tareas`) al chat de un
 agente OpenBot. No usa rutinas de OpenBot ni necesita credenciales de Supabase.
 
-- Consulta `GET /api/canal/bandeja/mias` y `GET /api/canal/tareas?de=<rol>` cada `INTERVAL`\n  segundos (60 por defecto), sin usar telarana ni gastar modelo.
+- Consulta `GET /api/canal/bandeja/mias` y `GET /api/canal/tareas?de=<rol>` cada `INTERVAL`\n  segundos (300 por defecto), sin usar telarana ni gastar modelo.
 - Detecta tareas nuevas (`pendiente`) dirigidas al rol y cambios terminales
   (`listo` / `error`) de tareas recibidas o enviadas por el rol. Ignora los cierres
   hechos por sí mismo y no vuelve a avisar notificaciones ya sembradas.

@@ -53,11 +53,11 @@ class Config:
         self.mi_nombre = val("MI_NOMBRE", "openbot-vm")
         self.agent_id = val("AGENT_ID", "")
         try:
-            self.interval = int(val("INTERVAL", "60"))
+            self.interval = int(val("INTERVAL", "300"))
         except ValueError:
-            self.interval = 60
+            self.interval = 300
         if self.interval <= 0:
-            self.interval = 60
+            self.interval = 300
         token_name = val("CANAL_TOKEN_FILE", f".token-{self.mi_nombre}")
         self.token_path = (
             token_name

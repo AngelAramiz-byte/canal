@@ -408,8 +408,12 @@ export class SupaStore implements CanalStore {
   }
   async mias(agenteId: string, nombre: string, historial = false) {
     const sql = this.con();
+    // Solo columnas que usa /bandeja/mias (tarea truncada igual que la respuesta):
+    // evita transferir secreto/adjuntos y texto completo en cada polling.
+    const cols = sql`id, de, para, estado, fase, creada, left(tarea, 2000) as tarea,
+      asunto, prioridad, vence, ronda, turno, ext, firma, resumen, por, terminada, archivada_en`;
     if (!historial) {
-      const rows = (await sql`select * from canal_tareas
+      const rows = (await sql`select ${cols} from canal_tareas
         where ((para = ${agenteId} or para::text = ${nombre})
           and coalesce(fase, estado) in ('pendiente', 'en_proceso', 'fix'))
         or ((de = ${agenteId} or de::text = ${nombre}) and fase = 'revision')
@@ -419,11 +423,11 @@ export class SupaStore implements CanalStore {
         return { ...d, estado: esFaseV2(d.fase) ? d.fase : d.estado };
       });
     }
-    const activos = (await sql`select * from canal_tareas
+    const activos = (await sql`select ${cols} from canal_tareas
       where (de = ${agenteId} or de::text = ${nombre} or para = ${agenteId} or para::text = ${nombre})
         and coalesce(fase, estado) in ('listo', 'error')
       order by creada desc limit 50`) as unknown as Record<string, unknown>[];
-    const papel = (await sql`select * from canal_papelera
+    const papel = (await sql`select ${cols} from canal_papelera
       where (de = ${agenteId} or de::text = ${nombre} or para = ${agenteId} or para::text = ${nombre})
         and (fase in ('terminada', 'verificada', 'error')
           or (fase is null and estado in ('listo', 'error')))
@@ -449,16 +453,40 @@ export class SupaStore implements CanalStore {
     const ccNombre = JSON.stringify([{ para: agente.nombre }]);
     const party = sql`(de = ${agente.id} or de::text = ${agente.nombre} or para = ${agente.id} or para::text = ${agente.nombre}
       or cc @> ${ccId}::jsonb or cc @> ${ccNombre}::jsonb)`;
-    const activos =
-      (await sql`select * from canal_tareas where ${party} order by creada desc limit 500`) as unknown as Record<
-        string,
-        unknown
-      >[];
-    const papel =
-      (await sql`select * from canal_papelera where ${party} order by creada desc limit 500`) as unknown as Record<
-        string,
-        unknown
-      >[];
+    // Filtros empujados a SQL: no traer 500+500 filas completas para filtrar en memoria.
+    const filtro = sql`
+      and (${filtros.para ?? null}::text is null or para::text = ${filtros.para ?? null})
+      and (${filtros.de ?? null}::text is null or de::text = ${filtros.de ?? null})
+      and (${filtros.fase ?? null}::text is null or coalesce(fase, estado) = ${filtros.fase ?? null})
+      and (${filtros.asunto ?? null}::text is null
+        or strpos(lower(coalesce(asunto, '')), lower(${filtros.asunto ?? null})) > 0)
+      and (${filtros.q ?? null}::text is null
+        or strpos(lower(coalesce(asunto, '') || ' ' || coalesce(tarea, '') || ' ' || coalesce(resumen, '') || ' ' || id),
+          lower(${filtros.q ?? null})) > 0)
+      and (${filtros.desde ?? null}::text is null or creada >= ${filtros.desde ?? null}::timestamptz)
+      and (${filtros.hasta ?? null}::text is null or creada <= ${filtros.hasta ?? null}::timestamptz)
+      and (${filtros.prioridad ?? null}::text is null or coalesce(prioridad, 'normal') = ${filtros.prioridad ?? null})
+      and (${filtros.venceDesde ?? null}::text is null
+        or (vence is not null and vence >= ${filtros.venceDesde ?? null}::timestamptz))
+      and (${filtros.venceHasta ?? null}::text is null
+        or (vence is not null and vence <= ${filtros.venceHasta ?? null}::timestamptz))
+      and (${filtros.vencidas === true} = false
+        or (vence is not null and vence < now() and coalesce(archivada, false) = false
+          and estado not in ('listo', 'error')
+          and (fase is null or fase not in ('terminada', 'verificada', 'error', 'listo'))))
+    `;
+    const limit = Math.max(1, Math.min(200, filtros.limit ?? 50));
+    const limiteSql = Math.min(220, limit + 10);
+    const cols = sql`id, de, para, estado, fase, asunto, prioridad, vence, turno, turno_ext, ronda,
+      destino, ext, cc, relacionado_con, creada, terminada, archivada, archivada_en`;
+    // tarea/resumen solo si se busca por texto (q); el resumen compacto no los devuelve.
+    const extraQ = filtros.q ? sql`, tarea, resumen` : sql``;
+    const activos = (await sql`select ${cols}${extraQ} from canal_tareas
+      where ${party} ${filtro}
+      order by creada desc, id desc limit ${limiteSql}`) as unknown as Record<string, unknown>[];
+    const papel = (await sql`select ${cols}${extraQ} from canal_papelera
+      where ${party} ${filtro}
+      order by creada desc, id desc limit ${limiteSql}`) as unknown as Record<string, unknown>[];
     const docs: DocTarea[] = [];
     const vistos = new Set<string>();
     for (const r of [...papel, ...activos]) {
@@ -468,7 +496,11 @@ export class SupaStore implements CanalStore {
       const fase = esFaseV2(d.fase) ? d.fase : d.estado;
       docs.push({ ...d, estado: fase });
     }
-    return filtrarTareas(docs, filtros);
+    const cursor = filtros.cursor;
+    const filtrosFinal = cursor
+      ? { ...filtros, cursor }
+      : filtros;
+    return filtrarTareas(docs, filtrosFinal);
   }
   async rolesActividad(): Promise<ActividadRol[]> {
     const sql = this.con();
