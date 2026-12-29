@@ -23,6 +23,8 @@ describe("canal edge adapter: normalización de path", () => {
       "/api/canal/salud",
     );
     expect(normalizarPathCanal("/health")).toBe("/health");
+    expect(normalizarPathCanal("/canal/health")).toBe("/health");
+    expect(normalizarPathCanal("/canal")).toBe("/");
     expect(normalizarPathCanal("/api/canal/tareas/c-1")).toBe(
       "/api/canal/tareas/c-1",
     );

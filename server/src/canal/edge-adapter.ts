@@ -1,12 +1,22 @@
 /** Adaptador HTTP para Supabase Edge: quita `/functions/v1/canal` antes de Hono. */
 
 const PREFIJO_EDGE = "/functions/v1/canal";
+const PREFIJO_SLUG = "/canal";
 
 export function normalizarPathCanal(pathname: string): string {
   const p = pathname || "/";
-  if (p === PREFIJO_EDGE) return "/";
+  if (
+    p === PREFIJO_EDGE ||
+    p === `${PREFIJO_EDGE}/` ||
+    p === PREFIJO_SLUG ||
+    p === `${PREFIJO_SLUG}/`
+  )
+    return "/";
   if (p.startsWith(`${PREFIJO_EDGE}/`))
     return p.slice(PREFIJO_EDGE.length) || "/";
+  // En algunos despliegues el runtime deja solo /<slug>/... en req.url.
+  if (p.startsWith(`${PREFIJO_SLUG}/`))
+    return p.slice(PREFIJO_SLUG.length) || "/";
   return p;
 }
 
