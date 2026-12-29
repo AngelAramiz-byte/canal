@@ -21,6 +21,11 @@ export const TIPOS_REVISION = [
   "fix-pedido",
   "fix-entrega",
   "verificacion",
+  // Gestión de hilo: no cambian de fase, quedan solo como historial.
+  "comentario",
+  "reasignacion",
+  "reabierto",
+  "cancelacion",
 ] as const;
 export type TipoRevision = (typeof TIPOS_REVISION)[number];
 

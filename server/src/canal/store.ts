@@ -1,5 +1,6 @@
 import postgres from "postgres";
 import { entornoCanal } from "./env.ts";
+import { filtrarTareas } from "./filtro-tareas.ts";
 import type { FirmaVerificada } from "./extensiones.ts";
 import {
   esFaseV2,
@@ -83,6 +84,13 @@ export type FiltrosTareas = {
   fase?: string;
   asunto?: string;
   desde?: string;
+  hasta?: string;
+  prioridad?: Prioridad;
+  venceDesde?: string;
+  venceHasta?: string;
+  vencidas?: boolean;
+  q?: string;
+  cursor?: string;
   limit?: number;
 };
 
@@ -125,6 +133,7 @@ export interface CanalStore {
     clave: string,
   ): Promise<{ id: string; estado: string } | null>;
   guardarTarea(doc: DocTarea): Promise<boolean>;
+  restaurarTarea(doc: DocTarea): Promise<boolean>;
   revisiones(tareaId: string): Promise<Revision[]>;
   agregarRevision(tareaId: string, rev: Revision): Promise<boolean>;
   listarTareas(
@@ -324,6 +333,35 @@ export class SupaStore implements CanalStore {
       where id = ${doc.id} returning id`;
     return rows.length > 0;
   }
+  async restaurarTarea(doc: DocTarea) {
+    const sql = this.con();
+    try {
+      await sql.begin(async (tx) => {
+        await tx`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, ext, firma, estado, creada,
+          asunto, relacionado_con, prioridad, vence, secreto, cc, fase, turno, turno_ext, ronda,
+          verificado_por, verificada_en, archivada, archivada_en, idempotency_key)
+          values (${doc.id}, ${doc.de}, ${doc.para}, ${doc.tarea},
+            ${doc.dir ?? null}, ${doc.sesion ?? null}, ${doc.destino ?? null},
+            ${doc.adjuntos?.length ? JSON.stringify(doc.adjuntos) : null}::jsonb,
+            ${doc.ext ?? null},
+            ${doc.firma ? JSON.stringify(doc.firma) : null}::jsonb,
+            ${doc.estado ?? "pendiente"}, ${doc.creada},
+            ${doc.asunto ?? null}, ${doc.relacionado_con ?? null}, ${doc.prioridad ?? null},
+            ${doc.vence ?? null}, ${doc.secreto ?? null},
+            ${doc.cc?.length ? JSON.stringify(doc.cc) : null}::jsonb,
+            ${doc.fase ?? null}, ${doc.turno ?? null}, ${doc.turno_ext ?? null}, ${doc.ronda ?? 0},
+            ${doc.verificado_por ?? null}, ${doc.verificada_en ?? null},
+            ${doc.archivada ?? false}, ${doc.archivada_en ?? null},
+            ${doc.idempotency_key ?? null})`;
+        await tx`delete from canal_papelera where id = ${doc.id}`;
+      });
+      return true;
+    } catch (e) {
+      if (String((e as Error)?.message ?? e).includes("duplicate"))
+        return false;
+      throw e;
+    }
+  }
   async revisiones(tareaId: string) {
     const sql = this.con();
     const rows =
@@ -428,20 +466,9 @@ export class SupaStore implements CanalStore {
       if (vistos.has(d.id)) continue;
       vistos.add(d.id);
       const fase = esFaseV2(d.fase) ? d.fase : d.estado;
-      if (filtros.para && d.para !== filtros.para) continue;
-      if (filtros.de && d.de !== filtros.de) continue;
-      if (filtros.fase && fase !== filtros.fase) continue;
-      if (
-        filtros.asunto &&
-        !(d.asunto ?? "").toLowerCase().includes(filtros.asunto.toLowerCase())
-      )
-        continue;
-      if (filtros.desde && String(d.creada ?? "") < filtros.desde) continue;
       docs.push({ ...d, estado: fase });
     }
-    docs.sort((a, b) => String(b.creada).localeCompare(String(a.creada)));
-    const limit = Math.max(1, Math.min(200, filtros.limit ?? 50));
-    return docs.slice(0, limit);
+    return filtrarTareas(docs, filtros);
   }
   async rolesActividad(): Promise<ActividadRol[]> {
     const sql = this.con();
