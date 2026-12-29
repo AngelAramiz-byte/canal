@@ -46,7 +46,7 @@ class Config:
             return got if got not in (None, "") else default
 
         self.canal_dir = val("CANAL_DIR", "/var/lib/openbot/canal")
-        self.canal_url = val("CANAL_URL", "https://canal-mvrc.onrender.com")
+        self.canal_url = val("CANAL_URL", "https://snhyrpcovzpiffprxagi.supabase.co/functions/v1/canal")
         self.automation_dir = val(
             "AUTOMATION_DIR", "/var/lib/openbot/.config/OpenBot/automation"
         )
@@ -121,7 +121,10 @@ def canal_get(cfg, token, path):
 
 def fetch_sources(cfg, token):
     mias_data = canal_get(cfg, token, "/api/canal/bandeja/mias")
-    tel_data = canal_get(cfg, token, "/api/canal/telarana")
+    de_q = urllib.parse.quote(cfg.mi_nombre, safe="")
+    list_data = canal_get(
+        cfg, token, f"/api/canal/tareas?de={de_q}&limit=200"
+    )
 
     tareas = mias_data.get("tareas", [])
     if not isinstance(tareas, list):
@@ -131,12 +134,11 @@ def fetch_sources(cfg, token):
         if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
             received[item["id"]] = item
 
-    aristas = tel_data.get("aristas", [])
-    pendientes = tel_data.get("pendientes", [])
-    if not isinstance(aristas, list) or not isinstance(pendientes, list):
-        raise FetchError("formato inesperado en telarana")
+    items = list_data.get("tareas", [])
+    if not isinstance(items, list):
+        raise FetchError("formato inesperado en tareas")
     tel_map = {}
-    for item in list(aristas) + list(pendientes):
+    for item in items:
         if not isinstance(item, dict):
             continue
         tid = item.get("id")
@@ -223,7 +225,7 @@ def build_text(evento, estado, tid, de, para, extract, es_nueva):
 
 
 def make_event(tid, evento, estado, de, para, extract):
-    es_nueva = evento == "nueva"
+    es_nueva = evento in ("nueva", "fix", "revision")
     return {
         "id": one_line(tid, 80),
         "evento": evento,
@@ -243,13 +245,13 @@ def touch_seen(seen, tid, estado):
         seen.pop(next(iter(seen)))
 
 
-def seed_seen(seen, received, tel_map, mi_nombre):
+def seed_seen(seen, received, tel_map, mi_nombre, my_id=None):
     for tid, item in received.items():
         estado = item.get("estado")
         if isinstance(estado, str):
             touch_seen(seen, tid, estado)
     for tid, item in tel_map.items():
-        if item.get("de") != mi_nombre:
+        if item.get("de") not in (mi_nombre, my_id):
             continue
         estado = item.get("estado")
         if isinstance(estado, str):
@@ -277,6 +279,17 @@ def detect_events(cfg, token, received, tel_map, state, my_id):
                     item.get("tarea", ""),
                 )
             )
+        elif estado in ("fix", "revision") and prev != estado:
+            events.append(
+                make_event(
+                    tid,
+                    estado,
+                    estado,
+                    de,
+                    cfg.mi_nombre,
+                    item.get("asunto", ""),
+                )
+            )
         elif estado in ("listo", "error") and prev != estado:
             por = item.get("por")
             own = por == cfg.mi_nombre or (my_id is not None and por == my_id)
@@ -294,7 +307,7 @@ def detect_events(cfg, token, received, tel_map, state, my_id):
         touch_seen(seen, tid, estado)
 
     for tid, item in tel_map.items():
-        if item.get("de") != cfg.mi_nombre:
+        if item.get("de") not in (cfg.mi_nombre, my_id):
             continue
         estado = item.get("estado")
         if not isinstance(estado, str):
@@ -508,7 +521,7 @@ def run_cycle(cfg, dry_run=False):
         }
         if my_id:
             state["my_id"] = my_id
-        seed_seen(state["seen"], received, tel_map, cfg.mi_nombre)
+        seed_seen(state["seen"], received, tel_map, cfg.mi_nombre, my_id)
         if my_id:
             state["my_id"] = my_id
         if dry_run:
