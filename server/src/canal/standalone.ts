@@ -23,7 +23,7 @@ const supabaseServiceKey = (
 
 const app = new Hono();
 const extensiones = cargarExtensionesEnv(process.env);
-app.get("/", (context) => context.redirect("/telarana"));
+app.get("/", (context) => context.redirect("/api/canal/salud"));
 app.get("/health", (context) =>
   context.json({ status: "ok", servicio: "canal" }),
 );

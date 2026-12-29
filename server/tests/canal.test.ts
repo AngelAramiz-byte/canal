@@ -520,7 +520,7 @@ describe("canal v1: identidad por agente", () => {
       expect(tela.aristas.length).toBe(1);
       expect(tela.aristas[0].estado).toBe("pendiente");
       expect(tela.aristas[0].tarea).toBeUndefined();
-      expect((await a.request("/telarana")).status).toBe(200);
+      expect((await a.request("/telarana")).status).toBe(404);
       expect((await a.request("/api/canal/salud")).status).toBe(200);
     } finally {
       rmSync(dir, { recursive: true, force: true });
