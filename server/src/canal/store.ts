@@ -1,4 +1,5 @@
 import postgres from "postgres";
+import { entornoCanal } from "./env.ts";
 import type { FirmaVerificada } from "./extensiones.ts";
 import {
   esFaseV2,
@@ -193,8 +194,13 @@ export class SupaStore implements CanalStore {
   constructor(private url: string) {}
   private con() {
     if (!this.db) {
+      // Edge/serverless: 1 conexión por isolate por defecto (evita agotar el pooler).
+      const rawMax = Number(entornoCanal().CANAL_DB_MAX ?? "1");
+      const max = Number.isFinite(rawMax)
+        ? Math.max(1, Math.min(5, Math.floor(rawMax)))
+        : 1;
       this.db = postgres(this.url, {
-        max: 3,
+        max,
         idle_timeout: 20,
         connect_timeout: 10,
         prepare: false,
