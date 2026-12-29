@@ -176,7 +176,7 @@ function isoDe(v: unknown): string {
   return typeof v === "string" ? v : String(v ?? "");
 }
 
-function filaDoc(r: Record<string, unknown>): DocTarea {
+export function filaDoc(r: Record<string, unknown>): DocTarea {
   const doc: Record<string, unknown> = { ...r, canal: "v1" };
   if ("firma_resultado" in doc) {
     doc.firmaResultado = parseJsonCampo(doc.firma_resultado);
@@ -185,6 +185,10 @@ function filaDoc(r: Record<string, unknown>): DocTarea {
   for (const k of ["firma", "firmaResultado", "adjuntos", "cc"]) {
     if (doc[k] !== undefined && doc[k] !== null)
       doc[k] = parseJsonCampo(doc[k]);
+  }
+  // timestamptz llega como Date: normalizar a ISO para ordenar/filtrar como texto.
+  for (const k of ["creada", "terminada", "archivada_en", "verificada_en", "vence"]) {
+    if (doc[k] instanceof Date) doc[k] = isoDe(doc[k]);
   }
   return doc as unknown as DocTarea;
 }
