@@ -1129,7 +1129,8 @@ export function createCanalRoutes(options: {
       ronda,
       ...(tipo === "verificacion"
         ? {
-            estado: "terminada",
+            // `estado` mantiene el dominio legacy (la fase v2 va en `fase`).
+            estado: "listo",
             verificado_por: yo.id,
             verificada_en: ahora,
             terminada: ahora,
