@@ -69,7 +69,9 @@ export default {
     const reqNormalizada = normalizarPeticionCanal(request);
     const ruta = new URL(reqNormalizada.url).pathname;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const trabajo = app.fetch(reqNormalizada).catch((err) => {
+    const trabajo = Promise.resolve()
+      .then(() => app.fetch(reqNormalizada))
+      .catch((err) => {
       const e = err as { code?: unknown; message?: unknown } | null;
       console.error(
         JSON.stringify({
