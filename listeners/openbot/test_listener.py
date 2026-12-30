@@ -610,5 +610,128 @@ class CanalGetRetryTest(unittest.TestCase):
         self.assertEqual(falso.call_count, 1)
 
 
+class CierreEjecutorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = listener.Config(
+            {
+                "CANAL_DIR": self.tmp.name,
+                "MI_NOMBRE": "openbot-pm",
+                "AGENT_ID": "agent-1",
+            }
+        )
+
+    def test_realtime_ejecutor_terminada_dedupe_por_ronda(self):
+        state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-ej"}
+        detalle = {
+            "id": "c-t",
+            "de": "uuid-emisor",
+            "para": "uuid-ej",
+            "fase": "terminada",
+            "estado": "listo",
+            "ronda": 1,
+            "asunto": "Cierre de prueba",
+            "resumen": "visto bueno",
+            "verificado_por": "uuid-emisor",
+        }
+        aviso = {
+            "evento": "cambio_estado",
+            "id": "c-t",
+            "de": "uuid-emisor",
+            "para": "uuid-ej",
+            "estado": "terminada",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=detalle):
+            ev = listener.realtime_aviso_to_event(self.cfg, "cb_t", state, aviso)
+            dup = listener.realtime_aviso_to_event(self.cfg, "cb_t", state, aviso)
+        self.assertIsNotNone(ev)
+        self.assertEqual((ev["evento"], ev["estado"]), ("terminada", "terminada"))
+        self.assertIn("visto bueno", ev["text"])
+        self.assertIsNone(dup)
+        self.assertEqual(len(state["queue"]), 1)
+
+        state["queue"].clear()
+        with mock.patch.object(
+            listener, "fetch_detail", return_value={**detalle, "ronda": 2}
+        ):
+            ev2 = listener.realtime_aviso_to_event(self.cfg, "cb_t", state, aviso)
+        self.assertIsNotNone(ev2)
+        self.assertEqual(ev2["estado"], "terminada")
+
+    def test_realtime_ejecutor_verificada_y_papelera(self):
+        state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-ej"}
+        detalle = {
+            "id": "c-v",
+            "de": "uuid-emisor",
+            "para": "uuid-ej",
+            "fase": "verificada",
+            "estado": "listo",
+            "ronda": 1,
+            "asunto": "Verificada",
+            "verificado_por": "uuid-emisor",
+        }
+        aviso = {
+            "evento": "cambio_estado",
+            "id": "c-v",
+            "de": "uuid-emisor",
+            "para": "uuid-ej",
+            "estado": "verificada",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=detalle):
+            ev = listener.realtime_aviso_to_event(self.cfg, "cb_t", state, aviso)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["estado"], "verificada")
+
+        state2 = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-ej"}
+        archivada = {
+            "id": "c-p",
+            "de": "uuid-emisor",
+            "para": "uuid-ej",
+            "fase": "papelera",
+            "estado": "listo",
+            "ronda": 1,
+            "asunto": "Archivada",
+            "archivada": True,
+            "verificado_por": "uuid-emisor",
+        }
+        aviso2 = {
+            "evento": "cambio_estado",
+            "id": "c-p",
+            "de": "uuid-emisor",
+            "para": "uuid-ej",
+            "estado": "terminada",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=archivada):
+            evp = listener.realtime_aviso_to_event(self.cfg, "cb_t", state2, aviso2)
+        self.assertIsNotNone(evp)
+        self.assertEqual(evp["estado"], "terminada")
+
+    def test_webhook_ejecutor_terminada_dedupe(self):
+        state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-ej"}
+        detalle = {
+            "id": "c-w",
+            "de": "orquestador",
+            "para": self.cfg.mi_nombre,
+            "fase": "terminada",
+            "estado": "listo",
+            "ronda": 1,
+            "asunto": "Webhook cierre",
+        }
+        payload = {
+            "id": "c-w",
+            "evento": "tarea_terminada",
+            "de": "orquestador",
+            "para": self.cfg.mi_nombre,
+            "estado": "terminada",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=detalle):
+            ev = listener.webhook_payload_to_event(self.cfg, "cb_t", state, payload)
+            dup = listener.webhook_payload_to_event(self.cfg, "cb_t", state, payload)
+        self.assertIsNotNone(ev)
+        self.assertEqual((ev["evento"], ev["estado"]), ("terminada", "terminada"))
+        self.assertIsNone(dup)
+
+
 if __name__ == "__main__":
     unittest.main()
