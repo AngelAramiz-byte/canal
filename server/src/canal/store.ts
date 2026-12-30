@@ -56,7 +56,7 @@ export type DocTarea = {
   adjuntos?: AdjuntoEntrada[];
   creada: string;
   estado: string;
-  canal: "v1";
+  canal: "v1" | "v2";
   resumen?: string;
   por?: string;
   terminada?: string;
@@ -186,7 +186,10 @@ function isoDe(v: unknown): string {
 }
 
 export function filaDoc(r: Record<string, unknown>): DocTarea {
-  const doc: Record<string, unknown> = { ...r, canal: "v1" };
+  const doc: Record<string, unknown> = {
+    ...r,
+    canal: r.canal === "v2" ? "v2" : "v1",
+  };
   if ("firma_resultado" in doc) {
     doc.firmaResultado = parseJsonCampo(doc.firma_resultado);
     delete doc.firma_resultado;
@@ -265,7 +268,7 @@ export class SupaStore implements CanalStore {
     try {
       await sql`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, ext, firma, estado, creada,
         asunto, relacionado_con, prioridad, vence, secreto, cc, fase, turno, turno_ext, ronda,
-        verificado_por, verificada_en, archivada, archivada_en, idempotency_key)
+        verificado_por, verificada_en, archivada, archivada_en, idempotency_key, canal)
         values (${doc.id}, ${doc.de}, ${doc.para}, ${doc.tarea},
           ${doc.dir ?? null}, ${doc.sesion ?? null}, ${doc.destino ?? null},
           ${doc.adjuntos?.length ? JSON.stringify(doc.adjuntos) : null}::jsonb,
@@ -278,7 +281,7 @@ export class SupaStore implements CanalStore {
           ${doc.fase ?? null}, ${doc.turno ?? null}, ${doc.turno_ext ?? null}, ${doc.ronda ?? 0},
           ${doc.verificado_por ?? null}, ${doc.verificada_en ?? null},
           ${doc.archivada ?? false}, ${doc.archivada_en ?? null},
-          ${doc.idempotency_key ?? null})`;
+          ${doc.idempotency_key ?? null}, ${doc.canal ?? "v1"})`;
       return true;
     } catch (e) {
       if (String((e as Error)?.message ?? e).includes("duplicate"))
@@ -329,7 +332,8 @@ export class SupaStore implements CanalStore {
       verificado_por = ${doc.verificado_por ?? null},
       verificada_en = ${doc.verificada_en ?? null},
       archivada = ${doc.archivada ?? false}, archivada_en = ${doc.archivada_en ?? null},
-      idempotency_key = ${doc.idempotency_key ?? null}
+      idempotency_key = ${doc.idempotency_key ?? null},
+      canal = ${doc.canal ?? "v1"}
       where id = ${doc.id} returning id`;
     return rows.length > 0;
   }
@@ -339,7 +343,7 @@ export class SupaStore implements CanalStore {
       await sql.begin(async (tx) => {
         await tx`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, ext, firma, estado, creada,
           asunto, relacionado_con, prioridad, vence, secreto, cc, fase, turno, turno_ext, ronda,
-          verificado_por, verificada_en, archivada, archivada_en, idempotency_key)
+          verificado_por, verificada_en, archivada, archivada_en, idempotency_key, canal)
           values (${doc.id}, ${doc.de}, ${doc.para}, ${doc.tarea},
             ${doc.dir ?? null}, ${doc.sesion ?? null}, ${doc.destino ?? null},
             ${doc.adjuntos?.length ? JSON.stringify(doc.adjuntos) : null}::jsonb,
@@ -352,7 +356,7 @@ export class SupaStore implements CanalStore {
             ${doc.fase ?? null}, ${doc.turno ?? null}, ${doc.turno_ext ?? null}, ${doc.ronda ?? 0},
             ${doc.verificado_por ?? null}, ${doc.verificada_en ?? null},
             ${doc.archivada ?? false}, ${doc.archivada_en ?? null},
-            ${doc.idempotency_key ?? null})`;
+            ${doc.idempotency_key ?? null}, ${doc.canal ?? "v1"})`;
         await tx`delete from canal_papelera where id = ${doc.id}`;
       });
       return true;
@@ -411,7 +415,7 @@ export class SupaStore implements CanalStore {
     // Solo columnas que usa /bandeja/mias (tarea truncada igual que la respuesta):
     // evita transferir secreto/adjuntos y texto completo en cada polling.
     const cols = sql`id, de, para, estado, fase, creada, left(tarea, 2000) as tarea,
-      asunto, prioridad, vence, ronda, turno, ext, firma, resumen, por, terminada, archivada_en`;
+      asunto, prioridad, vence, ronda, turno, turno_ext, ext, firma, resumen, por, terminada, archivada_en, canal`;
     if (!historial) {
       const rows = (await sql`select ${cols} from canal_tareas
         where ((para = ${agenteId} or para::text = ${nombre})
@@ -478,7 +482,7 @@ export class SupaStore implements CanalStore {
     const limit = Math.max(1, Math.min(200, filtros.limit ?? 50));
     const limiteSql = Math.min(220, limit + 10);
     const cols = sql`id, de, para, estado, fase, asunto, prioridad, vence, turno, turno_ext, ronda,
-      destino, ext, cc, relacionado_con, creada, terminada, archivada, archivada_en`;
+      destino, ext, cc, relacionado_con, creada, terminada, archivada, archivada_en, canal`;
     // tarea/resumen solo si se busca por texto (q); el resumen compacto no los devuelve.
     const extraQ = filtros.q ? sql`, tarea, resumen` : sql``;
     const activos = (await sql`select ${cols}${extraQ} from canal_tareas
@@ -586,7 +590,7 @@ export class SupaStore implements CanalStore {
       await tx`insert into canal_papelera (id, de, para, tarea, dir, sesion, destino, estado, resumen, por, creada, terminada,
           ext, firma, firma_resultado, archivada_por, motivo, archivada_en, adjuntos,
           asunto, relacionado_con, prioridad, vence, secreto, cc, fase, turno, turno_ext, ronda,
-          verificado_por, verificada_en, archivada, idempotency_key)
+          verificado_por, verificada_en, archivada, idempotency_key, canal)
         values (${t.id}, ${t.de}, ${t.para}, ${t.tarea}, ${t.dir ?? null}, ${t.sesion ?? null}, ${t.destino ?? null},
           ${t.estado}, ${t.resumen ?? null}, ${t.por ?? null}, ${t.creada}, ${t.terminada ?? null},
           ${t.ext ?? null}, ${t.firma ? JSON.stringify(t.firma) : null}::jsonb,
@@ -598,7 +602,7 @@ export class SupaStore implements CanalStore {
           ${t.cc?.length ? JSON.stringify(t.cc) : null}::jsonb,
           ${t.fase ?? null}, ${t.turno ?? null}, ${t.turno_ext ?? null}, ${t.ronda ?? 0},
           ${t.verificado_por ?? null}, ${t.verificada_en ?? null},
-          ${true}, ${t.idempotency_key ?? null})`;
+          ${true}, ${t.idempotency_key ?? null}, ${t.canal ?? "v1"})`;
       await tx`delete from canal_tareas where id = ${id}`;
     });
     return "ok" as const;

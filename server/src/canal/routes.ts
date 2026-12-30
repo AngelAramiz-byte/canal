@@ -94,6 +94,7 @@ function armarBloques(doc: DocTarea, revisiones: Revision[]) {
   return {
     sobre: {
       id: doc.id,
+      canal: doc.canal ?? "v1",
       de: doc.de,
       para: doc.para,
       destino: doc.destino ?? null,
@@ -611,10 +612,18 @@ export function createCanalRoutes(options: {
     const adjuntos = pa.adjuntos;
     let extNorm: string | null = null;
     let firmaVerificada: FirmaVerificada | null = null;
-    if (extensiones) {
-      const pe = parseExt(body?.ext);
+    if (body?.ext !== undefined && body?.ext !== null && body?.ext !== "") {
+      const pe = parseExt(body.ext);
       if ("error" in pe) return context.json({ error: pe.error }, 400);
       extNorm = pe.valor;
+      if (extensiones && !extPermitida(extensiones, dest, extNorm))
+        return context.json(
+          { error: "ext no registrada para el destinatario." },
+          400,
+        );
+    }
+    if (extensiones) {
+      if (!extNorm) extNorm = "DF";
       if (!extPermitida(extensiones, dest, extNorm))
         return context.json(
           { error: "ext no registrada para el destinatario." },
@@ -670,6 +679,7 @@ export function createCanalRoutes(options: {
             ...(relacionadoCon ? { relacionado_con: relacionadoCon } : {}),
             fase: "pendiente" as FaseV2,
             turno: dest.id,
+            turno_ext: extNorm ?? null,
             ronda: 0,
             archivada: false,
             archivada_en: null,
@@ -678,7 +688,7 @@ export function createCanalRoutes(options: {
       ...(idemKey ? { idempotency_key: idemKey } : {}),
       creada,
       estado: "pendiente",
-      canal: "v1",
+      canal: esV2 ? "v2" : "v1",
     };
     const ok = await store.crearTarea(doc).catch(() => false);
     if (!ok) {
@@ -825,6 +835,7 @@ export function createCanalRoutes(options: {
           Date.parse(t.vence) < Date.now();
         return {
           id: t.id,
+          canal: t.canal ?? "v1",
           de: t.de,
           de_nombre: nombres.get(t.de) ?? t.de,
           para: t.para,
@@ -1123,11 +1134,14 @@ export function createCanalRoutes(options: {
         : tipo === "verificacion"
           ? null
           : doc.de;
+    const nuevoTurnoExt =
+      tipo === "fix-pedido" ? (doc.ext ?? null) : null;
     const ahora = rec.en;
     const docNuevo: DocTarea = {
       ...doc,
       fase: nuevaFase,
       turno: nuevoTurno,
+      turno_ext: nuevoTurnoExt,
       ronda,
       ...(tipo === "verificacion"
         ? {
@@ -1144,10 +1158,17 @@ export function createCanalRoutes(options: {
     const revOk = await store.agregarRevision(id, rec).catch(() => false);
     if (!revOk)
       return context.json({ error: "No se pudo guardar la revisión." }, 500);
-    const updOk = await store.guardarTarea(docNuevo).catch(() => false);
+    const docGuardar =
+      tipo === "verificacion"
+        ? { ...docNuevo, fase: "verificada" as FaseV2 }
+        : docNuevo;
+    const updOk = await store.guardarTarea(docGuardar).catch(() => false);
     if (!updOk)
       return context.json({ error: "No se pudo actualizar la tarea." }, 500);
     if (tipo === "verificacion") {
+      const updFin = await store.guardarTarea(docNuevo).catch(() => false);
+      if (!updFin)
+        return context.json({ error: "No se pudo actualizar la tarea." }, 500);
       const arch = await store
         .archivarTarea(id, yo.id, null)
         .catch(() => "no" as const);
@@ -1768,6 +1789,18 @@ export function createCanalRoutes(options: {
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     if (hall.doc.para !== r.agente.id && hall.doc.para !== r.agente.nombre)
       return context.json({ error: "No existe esa delegación." }, 403);
+    const esTareaV2 =
+      hall.doc.canal === "v2" ||
+      esFaseV2(hall.doc.fase) ||
+      (hall.doc.asunto != null && hall.doc.fase != null);
+    if (esTareaV2)
+      return context.json(
+        {
+          error:
+            "Tarea v2: el ejecutor (para) entrega por POST /api/canal/tareas/:id/revisiones {resumen}; solo el emisor (de) verifica o pide fix por /revisiones. /resultado está deshabilitado para v2.",
+        },
+        409,
+      );
     const body = (await context.req.json().catch(() => null)) as {
       estado?: unknown;
       resumen?: unknown;

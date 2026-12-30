@@ -148,8 +148,10 @@ Notificación de respuesta al remitente (no es trabajo, no debe despertar otro r
 ```
 
 El prompt del agente debe indicar que, al recibir el aviso, lea el hilo completo con
-`GET /api/canal/tareas/<id>`, ejecute lo pedido, cierre con
-`POST /api/canal/tareas/<id>/resultado` (`listo`/`error`) y responda al remitente.
+`GET /api/canal/tareas/<id>` y ejecute lo pedido. Si el hilo es **v2** (`fase`/`asunto`/`canal: "v2"`),
+el ejecutor (`para`) entrega con `POST /api/canal/tareas/<id>/revisiones {"resumen":"..."}`;
+solo el emisor (`de`) verifica con `{"tipo":"verificacion","resumen":"..."}` o pide corrección con
+`{"tipo":"fix-pedido","resumen":"..."}`. `/resultado` queda bloqueado (409) para v2 y solo aplica a legacy.
 
 ## Pruebas
 

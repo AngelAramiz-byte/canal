@@ -151,7 +151,7 @@ export class ArchivoStore implements CanalStore {
       const doc = leerJson(path);
       if (doc)
         return {
-          doc: { ...doc, canal: "v1" as const },
+          doc: { ...doc, canal: (doc.canal ?? "v1") as "v1" | "v2" },
           fase: this.faseDeDoc(ext, doc),
         };
     }
@@ -171,7 +171,7 @@ export class ArchivoStore implements CanalStore {
     mkdirSync(this.dir, { recursive: true });
     writeFileSync(
       target,
-      JSON.stringify({ ...doc, canal: "v1" as const }, null, 2),
+      JSON.stringify({ ...doc, canal: (doc.canal ?? "v1") as "v1" | "v2" }, null, 2),
     );
     return true;
   }
@@ -182,7 +182,7 @@ export class ArchivoStore implements CanalStore {
     mkdirSync(this.dir, { recursive: true });
     writeFileSync(
       p.tarea,
-      JSON.stringify({ ...doc, canal: "v1" as const }, null, 2),
+      JSON.stringify({ ...doc, canal: (doc.canal ?? "v1") as "v1" | "v2" }, null, 2),
     );
     try {
       rmSync(p.papel);
@@ -247,12 +247,12 @@ export class ArchivoStore implements CanalStore {
       if (ext === "papelera") {
         if (!historial) continue;
         if (fase === "terminada" || fase === "verificada" || fase === "error")
-          cerrados.push({ ...doc, canal: "v1" as const });
+          cerrados.push({ ...doc, canal: (doc.canal ?? "v1") as "v1" | "v2" });
         continue;
       }
       if (ext === "resultado") {
         if (!historial || !esPara) continue;
-        cerrados.push({ ...doc, estado: fase, canal: "v1" as const });
+        cerrados.push({ ...doc, estado: fase, canal: (doc.canal ?? "v1") as "v1" | "v2" });
         continue;
       }
       if (!historial) {
@@ -260,9 +260,9 @@ export class ArchivoStore implements CanalStore {
           esPara &&
           (fase === "pendiente" || fase === "en_proceso" || fase === "fix")
         )
-          activos.push({ ...doc, estado: fase, canal: "v1" as const });
+          activos.push({ ...doc, estado: fase, canal: (doc.canal ?? "v1") as "v1" | "v2" });
         else if (esDe && fase === "revision")
-          activos.push({ ...doc, estado: fase, canal: "v1" as const });
+          activos.push({ ...doc, estado: fase, canal: (doc.canal ?? "v1") as "v1" | "v2" });
       }
     }
     const ordenar = (a: DocTarea, b: DocTarea) =>
@@ -396,7 +396,7 @@ export class ArchivoStore implements CanalStore {
           ...(res.firmaResultado ? { firmaResultado: res.firmaResultado } : {}),
           ...extraV2,
           terminada: new Date().toISOString(),
-          canal: "v1",
+          canal: (prev.canal ?? "v1") as "v1" | "v2",
         },
         null,
         2,
@@ -436,7 +436,7 @@ export class ArchivoStore implements CanalStore {
             ...(motivo ? { motivo } : {}),
             en: ahora,
           },
-          canal: "v1",
+          canal: (prev.canal ?? "v1") as "v1" | "v2",
         },
         null,
         2,
@@ -490,7 +490,7 @@ export class ArchivoStore implements CanalStore {
         doc.para !== nombre
       )
         continue;
-      out.push({ ...doc, canal: "v1" as const });
+      out.push({ ...doc, canal: (doc.canal ?? "v1") as "v1" | "v2" });
     }
     out.sort((a, b) => {
       const ta = String(
