@@ -49,7 +49,10 @@ Content-Type: application/json
 | `WEBHOOK_PORT` | no | Puerto local del receptor webhook (`POST /webhook`). `0`/vacio = desactivado. |
 | `WEBHOOK_HOST` | no | Bind del receptor webhook. Default `127.0.0.1` (con tunel local no hace falta exponerlo). |
 | `WEBHOOK_TOKEN` | si `WEBHOOK_PORT>0` | Bearer que debe traer el webhook; el mismo valor que el `token` de `CANAL_WEBHOOKS` para el rol. |
-| `FALLBACK_INTERVAL` | no | Segundos del barrido REST de respaldo cuando hay webhook. Default 900. |
+| `FALLBACK_INTERVAL` | no | Segundos del barrido REST de respaldo cuando hay push. Default 900. |
+| `SUPABASE_URL` | no | URL del proyecto Supabase para Realtime. Default `https://snhyrpcovzpiffprxagi.supabase.co`. |
+| `SUPABASE_ANON_KEY` | no | Llave publica (anon/publishable) para conectar Realtime; sin ella Realtime queda apagado. |
+| `REALTIME` | no | `0` desactiva Realtime; default activo si hay `SUPABASE_ANON_KEY`. |
 
 Archivos que crea dentro de `CANAL_DIR`:
 
@@ -109,6 +112,18 @@ publica se registra en el secreto `CANAL_WEBHOOKS` de Supabase como
 `{"<rol>":{"url":"https://.../webhook","token":"<WEBHOOK_TOKEN>"}}`.
 Sin webhook (o si falla) el barrido REST de respaldo sigue funcionando cada
 `FALLBACK_INTERVAL` (900 s por defecto).
+
+### Supabase Realtime (recomendado, sin puerto publico)
+
+El listener abre una conexion **saliente** WSS a Supabase Realtime y se une al canal
+privado `canal:<sha256(token del rol)>` (el mismo hash que guarda `canal_agentes.token_hash`).
+Un trigger de `canal_tareas` envia avisos cortos `{id, de, para, ext, estado}` por
+Broadcast; el listener pide el detalle por REST solo cuando recibe un aviso y aplica
+dedupe por ronda de revision/fix y estado. El acceso se restringe con RLS en
+`realtime.messages` (`server/sql/canal/11_canal_realtime.sql`): cada maquina solo
+necesita su token de rol y la `SUPABASE_ANON_KEY`; no requiere tunel ni puerto abierto.
+Reconecta automaticamente y deja el barrido REST de respaldo cada `FALLBACK_INTERVAL`
+(900 s por defecto con push).
 
 ## Formato esperado del canal
 
