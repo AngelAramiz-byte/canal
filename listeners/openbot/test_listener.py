@@ -380,13 +380,13 @@ class RealtimeTest(unittest.TestCase):
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-1", "de": "uuid-de", "para": "uuid-vm", "estado": "pendiente"},
+                {"evento": "tarea_nueva", "id": "c-1", "de": "uuid-de", "para": "uuid-vm", "estado": "pendiente"},
             )
             again = listener.realtime_aviso_to_event(
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-1", "de": "uuid-de", "para": "uuid-vm", "estado": "pendiente"},
+                {"evento": "tarea_nueva", "id": "c-1", "de": "uuid-de", "para": "uuid-vm", "estado": "pendiente"},
             )
         self.assertEqual((ev["evento"], ev["estado"]), ("nueva", "pendiente"))
         self.assertIsNone(again)
@@ -398,7 +398,7 @@ class RealtimeTest(unittest.TestCase):
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-old", "de": "uuid-de", "para": "uuid-vm"},
+                {"evento": "tarea_nueva", "id": "c-old", "de": "uuid-de", "para": "uuid-vm"},
             )
         self.assertIsNone(vieja)
 
@@ -418,19 +418,19 @@ class RealtimeTest(unittest.TestCase):
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+                {"evento": "cambio_estado", "id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
             )
             dup = listener.realtime_aviso_to_event(
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+                {"evento": "cambio_estado", "id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
             )
             ev2 = listener.realtime_aviso_to_event(
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+                {"evento": "cambio_estado", "id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
             )
         self.assertEqual(ev1["evento"], "revision")
         self.assertIsNone(dup)
@@ -442,7 +442,7 @@ class RealtimeTest(unittest.TestCase):
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+                {"evento": "cambio_estado", "id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
             )
         self.assertEqual(ev3["evento"], "revision")
 
@@ -460,13 +460,13 @@ class RealtimeTest(unittest.TestCase):
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-f", "de": "uuid-otro", "para": "uuid-vm", "estado": "fix"},
+                {"evento": "cambio_estado", "id": "c-f", "de": "uuid-otro", "para": "uuid-vm", "estado": "fix"},
             )
             f2 = listener.realtime_aviso_to_event(
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-f", "de": "uuid-otro", "para": "uuid-vm", "estado": "fix"},
+                {"evento": "cambio_estado", "id": "c-f", "de": "uuid-otro", "para": "uuid-vm", "estado": "fix"},
             )
         self.assertEqual((f1["evento"], f1["estado"]), ("fix", "fix"))
         self.assertIsNone(f2)
@@ -487,7 +487,7 @@ class RealtimeTest(unittest.TestCase):
                 self.cfg,
                 "cb_t",
                 state,
-                {"id": "c-res", "de": "uuid-vm", "para": "uuid-otro", "estado": "listo"},
+                {"evento": "cambio_estado", "id": "c-res", "de": "uuid-vm", "para": "uuid-otro", "estado": "listo"},
             )
         self.assertEqual((ev["evento"], ev["estado"]), ("listo", "listo"))
         self.assertIn("ok", ev["text"])
@@ -495,9 +495,20 @@ class RealtimeTest(unittest.TestCase):
             self.cfg,
             "cb_t",
             state,
-            {"id": "c-x", "de": "uuid-a", "para": "uuid-b", "estado": "pendiente"},
+            {"evento": "cambio_estado", "id": "c-x", "de": "uuid-a", "para": "uuid-b", "estado": "pendiente"},
         )
         self.assertIsNone(ajeno)
+
+    def test_evento_realtime_fuera_de_lista_ignorado(self):
+        state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-vm"}
+        self.assertIsNone(
+            listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"evento": "otro", "id": "c-1", "de": "uuid-vm", "para": "uuid-vm"},
+            )
+        )
 
     def test_http_request_descomprime_gzip(self):
         cuerpo = gzip.compress(b'{"ok":true}')

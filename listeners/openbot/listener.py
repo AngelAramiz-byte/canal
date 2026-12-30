@@ -441,6 +441,9 @@ def realtime_topic(token):
 def realtime_aviso_to_event(cfg, token, state, aviso):
     if not isinstance(aviso, dict):
         return None
+    evento = aviso.get("evento")
+    if evento not in ("tarea_nueva", "cambio_estado"):
+        return None
     tid = aviso.get("id")
     if not isinstance(tid, str) or not ID_RE.fullmatch(tid):
         return None
@@ -457,7 +460,10 @@ def realtime_aviso_to_event(cfg, token, state, aviso):
         return None
     para = aviso.get("para")
     de = aviso.get("de")
-    if para != my_id and de != my_id:
+    if evento == "tarea_nueva":
+        if para != my_id:
+            return None
+    elif para != my_id and de != my_id:
         return None
     detail = fetch_detail(cfg, token, tid)
     if not isinstance(detail, dict):
@@ -489,7 +495,13 @@ def realtime_aviso_to_event(cfg, token, state, aviso):
             extract = detail.get("asunto") or detail.get("tarea") or ""
         elif estado_doc in ("listo", "error"):
             por = detail.get("por") or ""
-            if por == my_id or por == cfg.mi_nombre:
+            verificado = detail.get("verificado_por") or ""
+            if (
+                por == my_id
+                or por == cfg.mi_nombre
+                or verificado == my_id
+                or verificado == cfg.mi_nombre
+            ):
                 return None
             estado, ev = estado_doc, estado_doc
             if state["seen"].get(tid) == estado:
@@ -699,7 +711,8 @@ def realtime_loop(cfg, wake, sync_on_first=False):
                                     hb_ref = None
                             elif ev_name == "broadcast" and m.get("topic") == channel:
                                 payload = m.get("payload") or {}
-                                if payload.get("type") == "broadcast" and payload.get("event") == "aviso":
+                                push_event = payload.get("event")
+                                if payload.get("type") == "broadcast" and push_event in ("tarea_nueva", "cambio_estado"):
                                     data = payload.get("payload")
                                     if isinstance(data, str):
                                         try:
@@ -707,7 +720,7 @@ def realtime_loop(cfg, wake, sync_on_first=False):
                                         except ValueError:
                                             data = None
                                     ev = None
-                                    if isinstance(data, dict):
+                                    if isinstance(data, dict) and data.get("evento") == push_event:
                                         with STATE_LOCK:
                                             state = load_state(cfg.state_path)
                                             tok = read_canal_token(cfg)
@@ -715,7 +728,7 @@ def realtime_loop(cfg, wake, sync_on_first=False):
                                                 ev = realtime_aviso_to_event(cfg, tok, state, data)
                                                 if ev:
                                                     save_state(cfg, state)
-                                                    log(cfg, f"realtime aviso id={data.get('id')} estado={data.get('estado')}")
+                                                    log(cfg, f"realtime {push_event} id={data.get('id')} estado={data.get('estado')}")
                                     if ev:
                                         wake.set()
                 now = time.monotonic()
