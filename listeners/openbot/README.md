@@ -115,11 +115,14 @@ sincroniza al arrancar.
 
 El listener abre una conexion **saliente** WSS a Supabase Realtime y se une al canal
 privado `canal:<sha256(token del rol)>` (el mismo hash que guarda `canal_agentes.token_hash`).
-Un trigger de `canal_tareas` envia avisos cortos `{id, de, para, ext, estado}` por
-Broadcast; el listener pide el detalle por REST solo cuando recibe un aviso y aplica
-dedupe por ronda de revision/fix y estado. El acceso se restringe con RLS en
-`realtime.messages` (`server/sql/canal/11_canal_realtime.sql`): cada maquina solo
-necesita su token de rol y la `SUPABASE_ANON_KEY`; no requiere tunel ni puerto abierto.
+Un trigger de `canal_tareas` envia solo dos eventos cortos por Broadcast:
+`tarea_nueva` (al destinatario) y `cambio_estado` (a remitente y destinatario, con
+`estado_anterior`), con payload `{evento, id, de, para, ext, estado}` sin texto ni
+filas completas. El listener pide el detalle por REST solo cuando recibe un aviso y
+aplica dedupe por ronda de revision/fix y estado. El acceso se restringe con RLS en
+`realtime.messages` (`server/sql/canal/11_canal_realtime.sql` y
+`12_canal_realtime_eventos.sql`): cada maquina solo necesita su token de rol y la
+`SUPABASE_ANON_KEY`; no requiere tunel ni puerto abierto.
 No hace polling periodico: sincroniza pendientes por REST al arrancar y cuando Realtime
 se reconecta (SUBSCRIBED tras una caida); heartbeat propio detecta conexiones caidas y
 reconecta con backoff exponencial.
