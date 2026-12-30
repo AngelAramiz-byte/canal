@@ -2,11 +2,18 @@
 """Vigila el canal de OpenBot y avisa novedades por el chat de un agente."""
 
 import argparse
+import base64
 import datetime
+import gzip
+import hashlib
 import http.server
 import json
 import os
 import re
+import select
+import socket
+import ssl
+import struct
 import sys
 import tempfile
 import threading
@@ -29,6 +36,7 @@ TIMEOUT = 10
 MAX_SEEN = 2000
 MAX_SENDS = 3
 ID_RE = re.compile(r"^c-[a-z0-9-]+$")
+STATE_LOCK = threading.RLock()
 
 
 class FetchError(Exception):
@@ -68,11 +76,20 @@ class Config:
             self.webhook_port = 0
         self.webhook_host = val("WEBHOOK_HOST", "127.0.0.1")
         self.webhook_token = val("WEBHOOK_TOKEN", "")
-        fallback_default = "900" if self.webhook_port > 0 else str(self.interval)
+        self.realtime_url = val(
+            "SUPABASE_URL",
+            "https://snhyrpcovzpiffprxagi.supabase.co",
+        ).rstrip("/")
+        self.realtime_anon_key = val("SUPABASE_ANON_KEY", "").strip()
+        self.realtime_enabled = (
+            bool(self.realtime_anon_key) and val("REALTIME", "1") != "0"
+        )
+        push_on = self.webhook_port > 0 or self.realtime_enabled
+        fallback_default = "900" if push_on else str(self.interval)
         try:
             self.fallback_interval = int(val("FALLBACK_INTERVAL", fallback_default))
         except ValueError:
-            self.fallback_interval = 900 if self.webhook_port > 0 else self.interval
+            self.fallback_interval = 900 if push_on else self.interval
         if self.fallback_interval <= 0:
             self.fallback_interval = self.interval
         token_name = val("CANAL_TOKEN_FILE", f".token-{self.mi_nombre}")
@@ -106,7 +123,13 @@ def http_request(url, headers, method="GET", data=None):
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return resp.status, read_limited(resp)
+            body = read_limited(resp)
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                try:
+                    body = gzip.decompress(body)
+                except OSError:
+                    pass
+            return resp.status, body
     except urllib.error.HTTPError as err:
         try:
             body = err.read(MAX_RESPONSE + 1)
@@ -123,7 +146,11 @@ def canal_get(cfg, token, path):
     url = cfg.canal_url.rstrip("/") + path
     status, body = http_request(
         url,
-        {"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        },
     )
     if status != 200:
         raise FetchError(f"HTTP {status} en {path}")
@@ -404,16 +431,301 @@ def webhook_payload_to_event(cfg, token, state, payload):
         if tid in state["seen"]:
             return None
     elif estado in ("fix", "revision"):
-        if prev == estado:
+        ronda = detail.get("ronda") or payload.get("ronda") or 0
+        rondas = state.setdefault("rondas", {})
+        if rondas.get(f"{tid}:{estado}") == ronda:
             return None
     elif prev == estado:
         return None
     ev_obj = make_event(tid, ev, estado, de, para, extract)
     if any(q.get("clientMessageId") == ev_obj["clientMessageId"] for q in state["queue"]):
         return None
+    if estado in ("fix", "revision"):
+        state.setdefault("rondas", {})[f"{tid}:{estado}"] = ronda
     touch_seen(state["seen"], tid, estado)
     state["queue"].append(ev_obj)
     return ev_obj
+
+
+def realtime_topic(token):
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return "canal:" + digest
+
+
+def realtime_aviso_to_event(cfg, token, state, aviso):
+    if not isinstance(aviso, dict):
+        return None
+    tid = aviso.get("id")
+    if not isinstance(tid, str) or not ID_RE.fullmatch(tid):
+        return None
+    my_id = state.get("my_id")
+    if not isinstance(my_id, str) or not my_id:
+        try:
+            yo = canal_get(cfg, token, "/api/canal/agentes/yo")
+            if isinstance(yo.get("id"), str) and yo["id"]:
+                my_id = yo["id"]
+                state["my_id"] = my_id
+        except FetchError:
+            return None
+    if not my_id:
+        return None
+    para = aviso.get("para")
+    de = aviso.get("de")
+    if para != my_id and de != my_id:
+        return None
+    detail = fetch_detail(cfg, token, tid)
+    if not isinstance(detail, dict):
+        return None
+    fase = detail.get("fase") or detail.get("estado") or ""
+    estado_doc = detail.get("estado") or ""
+    ronda = detail.get("ronda") or 0
+    extract = ""
+    if para == my_id:
+        if fase in ("pendiente", "en_proceso") or (
+            not detail.get("fase") and estado_doc == "pendiente"
+        ):
+            estado, ev = "pendiente", "nueva"
+            if tid in state["seen"]:
+                return None
+            extract = detail.get("tarea") or detail.get("asunto") or ""
+        elif fase == "fix":
+            estado, ev = "fix", "fix"
+            if state.setdefault("rondas", {}).get(f"{tid}:fix") == ronda:
+                return None
+            extract = detail.get("asunto") or detail.get("tarea") or ""
+        else:
+            return None
+    else:
+        if fase == "revision":
+            estado, ev = "revision", "revision"
+            if state.setdefault("rondas", {}).get(f"{tid}:revision") == ronda:
+                return None
+            extract = detail.get("asunto") or detail.get("tarea") or ""
+        elif estado_doc in ("listo", "error"):
+            por = detail.get("por") or ""
+            if por == my_id or por == cfg.mi_nombre:
+                return None
+            estado, ev = estado_doc, estado_doc
+            if state["seen"].get(tid) == estado:
+                return None
+            extract = detail.get("resumen") or ""
+        else:
+            return None
+    de_arg = cfg.mi_nombre if de == my_id else (de if isinstance(de, str) else "?")
+    para_arg = cfg.mi_nombre if para == my_id else (para if isinstance(para, str) else "?")
+    ev_obj = make_event(tid, ev, estado, de_arg, para_arg, extract)
+    if any(q.get("clientMessageId") == ev_obj["clientMessageId"] for q in state["queue"]):
+        return None
+    if estado in ("fix", "revision"):
+        state.setdefault("rondas", {})[f"{tid}:{estado}"] = ronda
+    touch_seen(state["seen"], tid, estado)
+    state["queue"].append(ev_obj)
+    return ev_obj
+
+
+class SimpleWebSocket:
+    """WebSocket mínimo (RFC6455) con biblioteca estándar para Realtime."""
+
+    def __init__(self, url, timeout=20):
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        secure = parts.scheme == "wss"
+        port = parts.port or (443 if secure else 80)
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        if secure:
+            self.sock = ssl.create_default_context().wrap_socket(
+                self.sock, server_hostname=host
+            )
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise OSError("websocket cerrado en handshake")
+            buf += chunk
+            if len(buf) > 65536:
+                raise OSError("handshake demasiado grande")
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        first = head.split(b"\r\n", 1)[0].decode("latin1", "replace")
+        if " 101 " not in first:
+            raise OSError("websocket handshake rechazado")
+        self.buf = rest
+        self.sock.settimeout(10)
+
+    def _read_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise OSError("websocket cerrado")
+            self.buf += chunk
+        out = self.buf[:n]
+        self.buf = self.buf[n:]
+        return out
+
+    def send_frame(self, opcode, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        header = bytearray([0x80 | opcode])
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", n))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text):
+        self.send_frame(0x1, text)
+
+    def recv_text(self):
+        fragments = b""
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            ln = b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", self._read_exact(2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", self._read_exact(8))[0]
+            if ln > 2 * 1024 * 1024:
+                raise OSError("frame demasiado grande")
+            mask = self._read_exact(4) if masked else None
+            data = self._read_exact(ln) if ln else b""
+            if mask:
+                data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+            if opcode == 0x9:
+                self.send_frame(0xA, data)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x8:
+                raise OSError("websocket close")
+            if opcode in (0x1, 0x2, 0x0):
+                fragments += data
+                if fin:
+                    return fragments.decode("utf-8")
+
+    def close(self):
+        try:
+            self.send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def realtime_loop(cfg, wake):
+    token = read_canal_token(cfg)
+    if not token:
+        log(cfg, "realtime sin token de canal")
+        return
+    topic = realtime_topic(token)
+    channel = "realtime:" + topic
+    base = cfg.realtime_url.replace("https://", "wss://").replace("http://", "ws://")
+    url = (
+        base.rstrip("/")
+        + "/realtime/v1/websocket?apikey="
+        + urllib.parse.quote(cfg.realtime_anon_key, safe="")
+        + "&vsn=1.0.0"
+    )
+    backoff = 1
+    while True:
+        ws = None
+        try:
+            ws = SimpleWebSocket(url)
+            join = {
+                "topic": channel,
+                "event": "phx_join",
+                "ref": "join-1",
+                "payload": {
+                    "config": {
+                        "broadcast": {"ack": False, "self": False},
+                        "presence": {"key": ""},
+                        "private": True,
+                    },
+                    "access_token": cfg.realtime_anon_key,
+                },
+            }
+            ws.send_text(json.dumps(join))
+            log(cfg, "realtime conectando")
+            last_hb = time.monotonic()
+            while True:
+                ready, _, _ = select.select([ws.sock], [], [], 1.0)
+                if ready:
+                    try:
+                        raw = ws.recv_text()
+                    except socket.timeout:
+                        raw = ""
+                    if raw:
+                        try:
+                            m = json.loads(raw)
+                        except ValueError:
+                            m = None
+                        if isinstance(m, dict):
+                            if m.get("event") == "phx_reply":
+                                status = (m.get("payload") or {}).get("status")
+                                if status == "ok":
+                                    backoff = 1
+                                    log(cfg, "realtime privado ok")
+                                elif status == "error":
+                                    raise OSError("join rechazado")
+                            elif m.get("event") == "broadcast" and m.get("topic") == channel:
+                                payload = m.get("payload") or {}
+                                if payload.get("type") == "broadcast" and payload.get("event") == "aviso":
+                                    data = payload.get("payload")
+                                    if isinstance(data, str):
+                                        try:
+                                            data = json.loads(data)
+                                        except ValueError:
+                                            data = None
+                                    ev = None
+                                    if isinstance(data, dict):
+                                        with STATE_LOCK:
+                                            state = load_state(cfg.state_path)
+                                            tok = read_canal_token(cfg)
+                                            if state is not None and tok:
+                                                ev = realtime_aviso_to_event(cfg, tok, state, data)
+                                                if ev:
+                                                    save_state(cfg, state)
+                                                    log(cfg, f"realtime aviso id={data.get('id')} estado={data.get('estado')}")
+                                    if ev:
+                                        wake.set()
+                now = time.monotonic()
+                if now - last_hb >= 25:
+                    ws.send_text(json.dumps({"topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": "hb"}))
+                    last_hb = now
+        except Exception as err:
+            msg = str(err).replace("\n", " ")[:120]
+            log(cfg, f"realtime reconectando en {backoff}s: {type(err).__name__} {msg}")
+            try:
+                if ws is not None:
+                    ws.close()
+            except Exception:
+                pass
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
 
 
 def load_state(path):
@@ -446,6 +758,13 @@ def load_state(path):
         "last_source_error": data.get("last_source_error")
         if isinstance(data.get("last_source_error"), str)
         else None,
+        "rondas": {
+            str(k): int(v)
+            for k, v in (data.get("rondas") or {}).items()
+            if isinstance(v, (int, float)) or (isinstance(v, str) and v.isdigit())
+        }
+        if isinstance(data.get("rondas"), dict)
+        else {},
     }
     if isinstance(data.get("my_id"), str):
         state["my_id"] = data["my_id"]
@@ -586,7 +905,7 @@ def deliver_queue(cfg, state, dry_run):
             break
 
 
-def run_cycle(cfg, dry_run=False):
+def _run_cycle_unlocked(cfg, dry_run=False):
     token = read_canal_token(cfg)
     if token is None:
         log(cfg, "falta token del canal")
@@ -602,6 +921,7 @@ def run_cycle(cfg, dry_run=False):
         state = {
             "seen": {},
             "queue": [],
+            "rondas": {},
             "last_send_error": None,
             "last_source_error": None,
         }
@@ -654,6 +974,11 @@ def run_cycle(cfg, dry_run=False):
     save_state(cfg, state)
 
 
+def run_cycle(cfg, dry_run=False):
+    with STATE_LOCK:
+        return _run_cycle_unlocked(cfg, dry_run=dry_run)
+
+
 def acquire_lock(cfg):
     os.makedirs(cfg.canal_dir, exist_ok=True)
     fh = open(cfg.lock_path, "a+")
@@ -692,11 +1017,12 @@ def release_lock(lock):
 
 
 def deliver_pending(cfg):
-    state = load_state(cfg.state_path)
-    if state is None:
-        return
-    deliver_queue(cfg, state, False)
-    save_state(cfg, state)
+    with STATE_LOCK:
+        state = load_state(cfg.state_path)
+        if state is None:
+            return
+        deliver_queue(cfg, state, False)
+        save_state(cfg, state)
 
 
 def make_webhook_handler(cfg, wake, state_lock):
@@ -738,6 +1064,7 @@ def make_webhook_handler(cfg, wake, state_lock):
                     state = {
                         "seen": {},
                         "queue": [],
+                        "rondas": {},
                         "last_send_error": None,
                         "last_source_error": None,
                     }
@@ -800,11 +1127,20 @@ def main(argv=None):
             log(cfg, f"error inesperado: {type(err).__name__}: {err}")
         if args.once:
             return 0
-        if cfg.webhook_port > 0:
-            try:
-                httpd = start_webhook_server(cfg, wake, state_lock)
-            except OSError as err:
-                log(cfg, f"webhook no pudo abrir {cfg.webhook_host}:{cfg.webhook_port}: {err}")
+        if cfg.realtime_enabled:
+            threading.Thread(
+                target=realtime_loop,
+                args=(cfg, wake),
+                name="canal-realtime",
+                daemon=True,
+            ).start()
+            log(cfg, "realtime hilo iniciado")
+        if cfg.webhook_port > 0 or cfg.realtime_enabled:
+            if cfg.webhook_port > 0:
+                try:
+                    httpd = start_webhook_server(cfg, wake, STATE_LOCK)
+                except OSError as err:
+                    log(cfg, f"webhook no pudo abrir {cfg.webhook_host}:{cfg.webhook_port}: {err}")
             last_poll = time.monotonic()
             while True:
                 now = time.monotonic()

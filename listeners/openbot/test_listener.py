@@ -1,3 +1,4 @@
+import gzip
 import importlib.util
 import json
 import os
@@ -332,6 +333,193 @@ class WebhookTest(unittest.TestCase):
         state = listener.load_state(cfg.state_path)
         self.assertEqual(len(state["queue"]), 1)
         self.assertEqual(state["queue"][0]["id"], "c-h1")
+
+
+class RealtimeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = listener.Config(
+            {
+                "CANAL_DIR": self.tmp.name,
+                "MI_NOMBRE": "openbot-vm",
+                "AGENT_ID": "agent-1",
+            }
+        )
+
+    def test_topic_deriva_de_token_y_config_realtime(self):
+        import hashlib
+
+        self.assertEqual(
+            listener.realtime_topic("cb_abc"),
+            "canal:" + hashlib.sha256(b"cb_abc").hexdigest(),
+        )
+        cfg = listener.Config(
+            {
+                "CANAL_DIR": self.tmp.name,
+                "MI_NOMBRE": "openbot-vm",
+                "AGENT_ID": "a",
+                "SUPABASE_ANON_KEY": "anon",
+            }
+        )
+        self.assertTrue(cfg.realtime_enabled)
+        self.assertEqual(cfg.fallback_interval, 900)
+        self.assertEqual(self.cfg.fallback_interval, 300)
+
+    def test_aviso_realtime_nueva_y_no_repite_viejas(self):
+        state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-vm"}
+        detalle = {
+            "id": "c-1",
+            "de": "uuid-de",
+            "para": "uuid-vm",
+            "estado": "pendiente",
+            "fase": "pendiente",
+            "tarea": "haz algo",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=detalle):
+            ev = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-1", "de": "uuid-de", "para": "uuid-vm", "estado": "pendiente"},
+            )
+            again = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-1", "de": "uuid-de", "para": "uuid-vm", "estado": "pendiente"},
+            )
+        self.assertEqual((ev["evento"], ev["estado"]), ("nueva", "pendiente"))
+        self.assertIsNone(again)
+        state["seen"]["c-old"] = "listo"
+        with mock.patch.object(
+            listener, "fetch_detail", return_value={**detalle, "id": "c-old"}
+        ):
+            vieja = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-old", "de": "uuid-de", "para": "uuid-vm"},
+            )
+        self.assertIsNone(vieja)
+
+    def test_aviso_revision_y_fix_dedupe_por_ronda(self):
+        state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-vm"}
+        rev1 = {
+            "id": "c-r",
+            "de": "uuid-vm",
+            "para": "uuid-otro",
+            "fase": "revision",
+            "estado": "pendiente",
+            "ronda": 1,
+            "asunto": "revisar",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=rev1):
+            ev1 = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+            )
+            dup = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+            )
+            ev2 = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+            )
+        self.assertEqual(ev1["evento"], "revision")
+        self.assertIsNone(dup)
+        self.assertIsNone(ev2)
+        state["queue"].clear()
+        rev2 = {**rev1, "ronda": 2}
+        with mock.patch.object(listener, "fetch_detail", return_value=rev2):
+            ev3 = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-r", "de": "uuid-vm", "para": "uuid-otro", "estado": "revision"},
+            )
+        self.assertEqual(ev3["evento"], "revision")
+
+        fix = {
+            "id": "c-f",
+            "de": "uuid-otro",
+            "para": "uuid-vm",
+            "fase": "fix",
+            "estado": "pendiente",
+            "ronda": 1,
+            "asunto": "corregir",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=fix):
+            f1 = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-f", "de": "uuid-otro", "para": "uuid-vm", "estado": "fix"},
+            )
+            f2 = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-f", "de": "uuid-otro", "para": "uuid-vm", "estado": "fix"},
+            )
+        self.assertEqual((f1["evento"], f1["estado"]), ("fix", "fix"))
+        self.assertIsNone(f2)
+
+    def test_aviso_resultado_listo_y_ajeno_ignorado(self):
+        state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-vm"}
+        detalle = {
+            "id": "c-res",
+            "de": "uuid-vm",
+            "para": "uuid-otro",
+            "fase": "terminada",
+            "estado": "listo",
+            "resumen": "ok",
+            "por": "uuid-otro",
+        }
+        with mock.patch.object(listener, "fetch_detail", return_value=detalle):
+            ev = listener.realtime_aviso_to_event(
+                self.cfg,
+                "cb_t",
+                state,
+                {"id": "c-res", "de": "uuid-vm", "para": "uuid-otro", "estado": "listo"},
+            )
+        self.assertEqual((ev["evento"], ev["estado"]), ("listo", "listo"))
+        self.assertIn("ok", ev["text"])
+        ajeno = listener.realtime_aviso_to_event(
+            self.cfg,
+            "cb_t",
+            state,
+            {"id": "c-x", "de": "uuid-a", "para": "uuid-b", "estado": "pendiente"},
+        )
+        self.assertIsNone(ajeno)
+
+    def test_http_request_descomprime_gzip(self):
+        cuerpo = gzip.compress(b'{"ok":true}')
+
+        class Resp:
+            status = 200
+            headers = {"Content-Encoding": "gzip"}
+
+            def read(self, n=-1):
+                return cuerpo[:n] if n and n > 0 else cuerpo
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch.object(listener.urllib.request, "urlopen", return_value=Resp()):
+            status, data = listener.http_request("http://x", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data.decode()), {"ok": True})
 
 
 class EnvioTest(unittest.TestCase):
