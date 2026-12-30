@@ -1,9 +1,11 @@
 # Canal: hilos A2A v2
 
-Formato **aditivo y opt-in**. Las tareas legacy (sin `formato: "v2"` ni campos nuevos)
-siguen exactamente igual: `/api/canal/tareas/:id/resultado`, `mias` y los 32 tests
-anteriores no cambian. El detalle v2 viaja en bloque `sobre` / `encargo` / `estado` /
-`revisiones`.
+Formato **obligatorio** para toda tarea nueva. `POST /api/canal/tareas` exige
+`formato: "v2"` y `asunto` (3-120); el formato legacy `{para,destino,tarea}` responde
+400 con guía de uso. Las tareas viejas abiertas (`canal: v1`, sin `fase`) pueden
+cerrarse todavía con `/resultado`; en todas las nuevas `/resultado` responde 409 y
+el cierre es por `/revisiones`. El detalle v2 viaja en bloque `sobre` / `encargo` /
+`estado` / `revisiones`.
 
 ## 1. Migración SQL
 
@@ -79,9 +81,9 @@ Aplicar a mano antes de desplegar el server v2:
 
 ### Crear — `POST /api/canal/tareas`
 
-Acepta además `formato: "v2"`, `asunto`, `prioridad`, `vence`, `cc`, `secreto`,
-`relacionado_con`. La presencia de cualquiera de los campos nuevos activa v2.
-Sigue respondiendo `{ "id": "...", "estado": "pendiente" }` (202).
+Exige `formato: "v2"` y `asunto` (3-120); además acepta `prioridad`, `vence`,
+`cc`, `secreto`, `relacionado_con`. `ext` y `turno_ext` se guardan siempre
+(`DF` por omisión). Sigue respondiendo `{ "id": "...", "estado": "pendiente" }` (202).
 
 `Idempotency-Key` (header opcional, 1-128 `A-Za-z0-9._:-`): repetir la misma clave con
 el mismo agente devuelve el mismo `{id, estado}` sin duplicar tarea ni re-disparar

@@ -73,7 +73,7 @@ describe("canal: errores de BD y bandeja resumida", () => {
         app,
         "POST",
         "/api/canal/tareas",
-        { para: "beta", tarea: "x".repeat(1500), destino: `procesar-beta` },
+        { formato: "v2", asunto: `Prueba ${i}`, para: "beta", tarea: "x".repeat(1500), destino: `procesar-beta` },
         alfa.token,
       );
       expect(r.status).toBe(202);
@@ -172,14 +172,14 @@ describe("canal: errores de BD y bandeja resumida", () => {
       app,
       "POST",
       "/api/canal/tareas",
-      { para: "beta", tarea: "solo una vez", idempotency_key: "body-key-1" },
+      { formato: "v2", asunto: "Idempotencia body", para: "beta", tarea: "solo una vez", idempotency_key: "body-key-1" },
       alfa.token,
     );
     const r2 = await req(
       app,
       "POST",
       "/api/canal/tareas",
-      { para: "beta", tarea: "solo una vez", idempotency_key: "body-key-1" },
+      { formato: "v2", asunto: "Idempotencia body", para: "beta", tarea: "solo una vez", idempotency_key: "body-key-1" },
       alfa.token,
     );
     expect(r1.status).toBe(202);

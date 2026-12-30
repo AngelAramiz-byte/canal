@@ -220,6 +220,7 @@ async function ejecutar(
         `entrega con POST ${CANAL}/api/canal/tareas/${id}/revisiones {"resumen":"<entrega corta y verificable>"} ` +
         `(o bash "${CANAL_VM}" entregar ${id} "resumen"); solo el emisor (de) verifica o pide fix por /revisiones. ` +
         `Si es legacy, ciérralo con bandeja_responder o bash "${CANAL_VM}" cerrar ${id} "resumen". ` +
+        `Si necesitas crear una tarea nueva, hazlo con POST /api/canal/tareas incluyendo formato:"v2" y asunto (obligatorio; el formato legacy responde 400). ` +
         `Si no puedes ejecutarlo, responde con el motivo. No crees tareas nuevas, no delegues.\n\n` +
         `Encargo:\n${tarea.slice(0, 6000)}`);
 

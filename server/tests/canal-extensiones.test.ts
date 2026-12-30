@@ -147,6 +147,8 @@ function tareaFirmada(params: {
     kid: meta.kid,
   });
   return {
+    formato: "v2",
+    asunto: "Prueba extensiones",
     para: params.para,
     tarea: params.tarea,
     ...(params.destino ? { destino: params.destino } : {}),
@@ -325,7 +327,7 @@ describe("extensiones y firma Ed25519 del canal", () => {
       a,
       "POST",
       "/api/canal/tareas",
-      { para: "grokbot", tarea: "sin firma" },
+      { formato: "v2", asunto: "Sin firma", para: "grokbot", tarea: "sin firma" },
       opencode.token,
     );
     expect(sinFirma.status).toBe(400);
@@ -436,7 +438,7 @@ describe("extensiones y firma Ed25519 del canal", () => {
   });
 
   test("cierre firmado: exige firma del agente ejecutor y conserva origen para el resultado", async () => {
-    const { a, llamadas, opencodePriv, grokPriv } = setup();
+    const { a, dir, llamadas, opencodePriv, grokPriv } = setup();
     const opencode = await registrar(a, "opencode");
     const grokbot = await registrar(a, "grokbot");
 
@@ -450,15 +452,19 @@ describe("extensiones y firma Ed25519 del canal", () => {
       ext: "aqua",
       tarea: "encargo",
     });
-    const crea = await req(
-      a,
-      "POST",
-      "/api/canal/tareas",
-      body,
-      opencode.token,
-    );
-    const { id } = (await crea.json()) as { id: string };
-    await flush();
+    const id = "c-ext-legacy-1";
+    await new ArchivoStore(dir).crearTarea({
+      id,
+      de: opencode.id,
+      para: grokbot.id,
+      tarea: "encargo",
+      destino: "procesar-grokbot",
+      ext: "aqua",
+      firma: body.firma as Firma,
+      creada: new Date().toISOString(),
+      estado: "pendiente",
+      canal: "v1",
+    });
     llamadas.length = 0;
 
     const sinFirma = await req(
@@ -528,16 +534,19 @@ describe("extensiones y firma Ed25519 del canal", () => {
       destino: "procesar-opencode",
       tarea: "trabajo desde grokbot",
     });
-    const crea2 = await req(
-      a,
-      "POST",
-      "/api/canal/tareas",
-      body2,
-      grokbot.token,
-    );
-    expect(crea2.status).toBe(202);
-    const { id: id2 } = (await crea2.json()) as { id: string };
-    await flush();
+    const id2 = "c-ext-legacy-2";
+    await new ArchivoStore(dir).crearTarea({
+      id: id2,
+      de: grokbot.id,
+      para: opencode.id,
+      tarea: "trabajo desde grokbot",
+      destino: "procesar-opencode",
+      ext: "DF",
+      firma: body2.firma as Firma,
+      creada: new Date().toISOString(),
+      estado: "pendiente",
+      canal: "v1",
+    });
     llamadas.length = 0;
 
     const cierre2 = resultadoFirmado({

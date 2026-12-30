@@ -1,4 +1,6 @@
-# Listener OpenCode del canal (Supabase Realtime privado)
+# Listener
+
+> v2 es obligatorio para crear tareas nuevas: `POST /api/canal/tareas` exige `formato: "v2"` y `asunto` (3-120); el formato legacy responde 400. OpenCode del canal (Supabase Realtime privado)
 
 `realtime-canal.ts` corre en Bun y despierta una sesión fija de OpenCode cuando llega
 trabajo del canal. No abre puertos ni usa túnel/webhook.

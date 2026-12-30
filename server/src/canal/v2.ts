@@ -1,6 +1,6 @@
 import type { Firma, FirmaVerificada } from "./extensiones.ts";
 
-/** Formato de hilo A2A v2 (aditivo, opt-in). */
+/** Formato de hilo A2A v2 (obligatorio para tareas nuevas). */
 
 export const FASES_V2 = [
   "pendiente",

@@ -93,7 +93,7 @@ describe("canal v1: identidad por agente", () => {
         a,
         "POST",
         "/api/canal/tareas",
-        { para: "grokbot", tarea: "hola" },
+        { formato: "v2", asunto: "Hola", para: "grokbot", tarea: "hola" },
         (
           (await (
             await req(a, "POST", "/api/canal/agentes/registrar", {
@@ -217,7 +217,7 @@ describe("canal v1: identidad por agente", () => {
     }
   });
 
-  test("papelera: archivar saca de mias, ver muestra fase, cerrar 404", async () => {
+  test("papelera: archivar saca de mias, ver muestra fase, cerrar 409", async () => {
     const dir = mkdtempSync(join(tmpdir(), "canal-"));
     try {
       const a = app(dir);
@@ -227,7 +227,7 @@ describe("canal v1: identidad por agente", () => {
         a,
         "POST",
         "/api/canal/tareas",
-        { para: "opencode", tarea: "x" },
+        { formato: "v2", asunto: "Papelera", para: "opencode", tarea: "x" },
         g.body.token,
       );
       const mias0 = (await (
@@ -292,7 +292,7 @@ describe("canal v1: identidad por agente", () => {
             o.body.token,
           )
         ).status,
-      ).toBe(404);
+      ).toBe(409);
       expect(
         (
           await req(
@@ -374,6 +374,8 @@ describe("canal v1: identidad por agente", () => {
         "POST",
         "/api/canal/tareas",
         {
+          formato: "v2",
+          asunto: "Fantasma",
           para: "nadie",
           tarea: "hola",
         },
@@ -385,6 +387,8 @@ describe("canal v1: identidad por agente", () => {
         "POST",
         "/api/canal/tareas",
         {
+          formato: "v2",
+          asunto: "Hola",
           para: "opencode",
           tarea: "hola",
           de: "suplantado",
@@ -428,7 +432,7 @@ describe("canal v1: identidad por agente", () => {
         a,
         "POST",
         "/api/canal/tareas",
-        { para: "opencode", tarea: "haz X" },
+        { formato: "v2", asunto: "Haz X", para: "opencode", tarea: "haz X" },
         g.body.token,
       );
       const miasG = await req(
@@ -464,25 +468,38 @@ describe("canal v1: identidad por agente", () => {
           )
         ).status,
       ).toBe(403);
-      const cierra = await req(
+      const atajo = await req(
         a,
         "POST",
         `/api/canal/tareas/${id}/resultado`,
-        { resumen: "hecho", sesion: "ses_abc123" },
+        { resumen: "atajo" },
         o.body.token,
       );
-      expect(cierra.status).toBe(200);
-      expect(
-        (
-          await req(
-            a,
-            "POST",
-            `/api/canal/tareas/${id}/resultado`,
-            { resumen: "otra" },
-            o.body.token,
-          )
-        ).status,
-      ).toBe(409);
+      expect(atajo.status).toBe(409);
+      const entrega = await req(
+        a,
+        "POST",
+        `/api/canal/tareas/${id}/revisiones`,
+        { resumen: "hecho" },
+        o.body.token,
+      );
+      expect(entrega.status).toBe(200);
+      const entregaOtra = await req(
+        a,
+        "POST",
+        `/api/canal/tareas/${id}/revisiones`,
+        { resumen: "otra" },
+        o.body.token,
+      );
+      expect(entregaOtra.status).toBe(409);
+      const verifica = await req(
+        a,
+        "POST",
+        `/api/canal/tareas/${id}/revisiones`,
+        { tipo: "verificacion", resumen: "visto bueno" },
+        g.body.token,
+      );
+      expect(verifica.status).toBe(200);
       const ver = await req(
         a,
         "GET",
@@ -491,8 +508,8 @@ describe("canal v1: identidad por agente", () => {
         g.body.token,
       );
       const doc = (await ver.json()) as Record<string, unknown>;
-      expect(doc).toMatchObject({ estado: "listo", sesion: "ses_abc123" });
-      expect(typeof doc.por).toBe("string");
+      expect(doc).toMatchObject({ estado: "listo", fase: "papelera" });
+      expect(doc.verificado_por).toBe(g.body.id);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -508,7 +525,7 @@ describe("canal v1: identidad por agente", () => {
         a,
         "POST",
         "/api/canal/tareas",
-        { para: "opencode", tarea: "secreto" },
+        { formato: "v2", asunto: "Secreto", para: "opencode", tarea: "secreto" },
         g.body.token,
       );
       const res = await a.request("/api/canal/telarana");

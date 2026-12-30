@@ -78,6 +78,26 @@ function webhookSimulado(
 }
 
 const flush = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+let legacySeq = 0;
+async function sembrarLegacy(
+  dir: string,
+  de: string,
+  para: string,
+  opts: { tarea?: string; destino?: string } = {},
+): Promise<string> {
+  const id = `c-legacy-hook-${++legacySeq}`;
+  await new ArchivoStore(dir).crearTarea({
+    id,
+    de,
+    para,
+    tarea: opts.tarea ?? "x",
+    ...(opts.destino ? { destino: opts.destino } : {}),
+    creada: new Date().toISOString(),
+    estado: "pendiente",
+    canal: "v1",
+  });
+  return id;
+}
 
 describe("canal webhook grokbot", () => {
   test("reconoce id fijo y nombre grokbot", () => {
@@ -100,6 +120,8 @@ describe("canal webhook grokbot", () => {
         "POST",
         "/api/canal/tareas",
         {
+          formato: "v2",
+          asunto: "Aviso webhook",
           para: "grokbot",
           tarea: "CONTENIDO_SECRETO_TAREA",
           destino: "canal-x",
@@ -127,6 +149,7 @@ describe("canal webhook grokbot", () => {
         para: "grokbot",
         estado: "pendiente",
         destino: "canal-x",
+        ext: "DF",
       });
       expect(texto).not.toContain("CONTENIDO_SECRETO_TAREA");
       expect(texto).not.toContain('"tarea"');
@@ -147,17 +170,10 @@ describe("canal webhook grokbot", () => {
 
       for (const estado of ["listo", "error"] as const) {
         llamadas.length = 0;
-        const crea = await req(
-          a,
-          "POST",
-          "/api/canal/tareas",
-          { para: "opencode", tarea: "haz X", destino: "destino-1" },
-          g.token,
-        );
-        expect(crea.status).toBe(202);
-        const id = ((await crea.json()) as { id: string }).id;
-        await flush();
-        // La creación no va dirigida a grokbot: no dispara tarea_nueva.
+        const id = await sembrarLegacy(dir, g.id, o.id, {
+          tarea: "haz X",
+          destino: "destino-1",
+        });
         expect(llamadas.length).toBe(0);
 
         const cierra = await req(
@@ -198,15 +214,7 @@ describe("canal webhook grokbot", () => {
       await registrar(a, "grokbot");
       const o = await registrar(a, "opencode");
       const d = await registrar(a, "dev");
-      const crea = await req(
-        a,
-        "POST",
-        "/api/canal/tareas",
-        { para: "dev", tarea: "haz Y" },
-        o.token,
-      );
-      expect(crea.status).toBe(202);
-      const id = ((await crea.json()) as { id: string }).id;
+      const id = await sembrarLegacy(dir, o.id, d.id, { tarea: "haz Y" });
       const cierra = await req(
         a,
         "POST",
@@ -229,14 +237,7 @@ describe("canal webhook grokbot", () => {
       const a = app(dir, webhookSimulado(llamadas));
       const g = await registrar(a, "grokbot");
       const o = await registrar(a, "opencode");
-      const crea = await req(
-        a,
-        "POST",
-        "/api/canal/tareas",
-        { para: "opencode", tarea: "haz Z" },
-        g.token,
-      );
-      const id = ((await crea.json()) as { id: string }).id;
+      const id = await sembrarLegacy(dir, g.id, o.id, { tarea: "haz Z" });
       const primera = await req(
         a,
         "POST",
@@ -279,15 +280,7 @@ describe("canal webhook grokbot", () => {
       const a = app(dir, webhookSimulado(llamadas, { env: {} }));
       const g = await registrar(a, "grokbot");
       const o = await registrar(a, "opencode");
-      const crea = await req(
-        a,
-        "POST",
-        "/api/canal/tareas",
-        { para: "grokbot", tarea: "sin webhook" },
-        o.token,
-      );
-      expect(crea.status).toBe(202);
-      const id = ((await crea.json()) as { id: string }).id;
+      const id = await sembrarLegacy(dir, o.id, g.id, { tarea: "sin webhook" });
       const cierra = await req(
         a,
         "POST",
@@ -326,32 +319,16 @@ describe("canal webhook grokbot", () => {
       );
       const g = await registrar(red, "grokbot");
       const o = await registrar(red, "opencode");
-      const crea = await req(
-        red,
-        "POST",
-        "/api/canal/tareas",
-        { para: "grokbot", tarea: "red caida" },
-        o.token,
-      );
-      expect(crea.status).toBe(202);
-      const id = ((await crea.json()) as { id: string }).id;
+      const idRed1 = await sembrarLegacy(dir, g.id, o.id, { tarea: "red caida" });
       const cierra = await req(
         red,
         "POST",
-        `/api/canal/tareas/${id}/resultado`,
+        `/api/canal/tareas/${idRed1}/resultado`,
         { resumen: "hecho" },
-        g.token,
+        o.token,
       );
       expect(cierra.status).toBe(200);
-      // Cierre de una tarea creada por grokbot: también falla el webhook sin alterar el 200.
-      const creaRed2 = await req(
-        red,
-        "POST",
-        "/api/canal/tareas",
-        { para: "opencode", tarea: "red caida 2" },
-        g.token,
-      );
-      const idRed2 = ((await creaRed2.json()) as { id: string }).id;
+      const idRed2 = await sembrarLegacy(dir, g.id, o.id, { tarea: "red caida 2" });
       const cierraRed2 = await req(
         red,
         "POST",
@@ -385,23 +362,15 @@ describe("canal webhook grokbot", () => {
       );
       const g2 = await registrar(lento, "grokbot");
       const o2 = await registrar(lento, "opencode");
-      const crea2 = await req(
-        lento,
-        "POST",
-        "/api/canal/tareas",
-        { para: "grokbot", tarea: "timeout" },
-        o2.token,
-      );
-      expect(crea2.status).toBe(202);
-      await flush(50);
-      expect(abortada).toBe(true);
-      const id2 = ((await crea2.json()) as { id: string }).id;
+      const id2 = await sembrarLegacy(join(dir, "timeout"), g2.id, o2.id, {
+        tarea: "timeout",
+      });
       const cierra2 = await req(
         lento,
         "POST",
         `/api/canal/tareas/${id2}/resultado`,
         { resumen: "hecho" },
-        g2.token,
+        o2.token,
       );
       expect(cierra2.status).toBe(200);
       await flush(50);
@@ -419,14 +388,7 @@ describe("canal webhook grokbot", () => {
       const a = app(dir, webhookSimulado(llamadas));
       const g = await registrar(a, "grokbot");
       const o = await registrar(a, "opencode");
-      const crea = await req(
-        a,
-        "POST",
-        "/api/canal/tareas",
-        { para: "opencode", tarea: "archivar" },
-        g.token,
-      );
-      const id = ((await crea.json()) as { id: string }).id;
+      const id = await sembrarLegacy(dir, g.id, o.id, { tarea: "archivar" });
       const archiva = await req(
         a,
         "POST",

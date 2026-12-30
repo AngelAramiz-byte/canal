@@ -137,6 +137,8 @@ describe("MCP remoto del canal (/mcp)", () => {
         authorization: `Bearer ${op.token}`,
       },
       body: JSON.stringify({
+        formato: "v2",
+        asunto: "Tarea MCP",
         para: "claude-duet",
         destino: "procesar-claude-duet",
         tarea: "haz desde canal",
@@ -166,7 +168,8 @@ describe("MCP remoto del canal (/mcp)", () => {
     });
     const cj = (await cierra.json()) as any; // biome-ignore lint/suspicious/noExplicitAny: test response
     expect(cj.result.isError).toBeUndefined();
-    expect(JSON.parse(cj.result.content[0].text).estado).toBe("listo");
+    expect(JSON.parse(cj.result.content[0].text).tipo).toBe("entrega");
+    expect(JSON.parse(cj.result.content[0].text).fase).toBe("revision");
 
     const otraVez = await toolCall(app, pm.token, "bandeja_responder", {
       id,
@@ -175,7 +178,26 @@ describe("MCP remoto del canal (/mcp)", () => {
     const oj = (await otraVez.json()) as any; // biome-ignore lint/suspicious/noExplicitAny: test response
     expect(oj.result.isError).toBe(true);
 
+    const verifica = await toolCall(app, op.token, "bandeja_responder", {
+      id,
+      resumen: "visto bueno MCP",
+      tipo: "verificacion",
+    });
+    const vjj = (await verifica.json()) as any; // biome-ignore lint/suspicious/noExplicitAny: test response
+    expect(vjj.result.isError).toBeUndefined();
+    expect(JSON.parse(vjj.result.content[0].text).fase).toBe("terminada");
+
+    const legado = await toolCall(app, pm.token, "bandeja_enviar", {
+      para: "opencode",
+      tarea: "legacy no permitido",
+    });
+    const lj = (await legado.json()) as any; // biome-ignore lint/suspicious/noExplicitAny: test response
+    expect(lj.result.isError).toBe(true);
+    expect(JSON.parse(lj.result.content[0].text).error).toContain('formato:"v2"');
+
     const envia = await toolCall(app, pm.token, "bandeja_enviar", {
+      formato: "v2",
+      asunto: "Encargo MCP",
       para: "opencode",
       destino: "procesar-opencode",
       tarea: "encargo desde duet",
@@ -190,6 +212,9 @@ describe("MCP remoto del canal (/mcp)", () => {
     const doc = (await leer.json()) as Record<string, unknown>;
     expect(doc.de).toBe(pm.id);
     expect(doc.destino).toBe("procesar-opencode");
+    expect(doc.canal).toBe("v2");
+    expect(doc.ext).toBe("DF");
+    expect(doc.turno_ext).toBe("DF");
   });
 
   test("GET /mcp no soportado y método JSON-RPC desconocido devuelve error", async () => {
