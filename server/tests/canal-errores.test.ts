@@ -18,6 +18,7 @@ function req(
   ruta: string,
   cuerpo?: unknown,
   token?: string,
+  extra: Record<string, string> = {},
 ) {
   return app.request(ruta, {
     method: metodo,
@@ -25,6 +26,7 @@ function req(
       "content-type": "application/json",
       ...(token ? { authorization: `Bearer ${token}` } : {}),
       "user-agent": "test-node-client",
+      ...extra,
     },
     body: cuerpo === undefined ? undefined : JSON.stringify(cuerpo),
   });
@@ -141,6 +143,7 @@ describe("canal: errores de BD y bandeja resumida", () => {
       beta.token,
     );
     expect(det.status).toBe(503);
+    expect(det.headers.get("retry-after")).toBe("2");
     expect(((await det.json()) as { error: string }).error).toContain("Error");
     const mias = await req(
       rota,
@@ -150,7 +153,146 @@ describe("canal: errores de BD y bandeja resumida", () => {
       beta.token,
     );
     expect(mias.status).toBe(503);
+    expect(mias.headers.get("retry-after")).toBe("2");
     expect(((await mias.json()) as { tareas?: unknown }).tareas).toBeUndefined();
     expect(store.descartes).toBeGreaterThanOrEqual(2);
+  });
+
+  test("POST /tareas acepta idempotency_key en body y no duplica", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canal-errores-"));
+    dirs.push(dir);
+    const app = createCanalRoutes({
+      bootstrap: BOOT,
+      store: new ArchivoStore(dir),
+      webhook: { env: {} },
+    });
+    const alfa = await registrar(app, "alfa");
+    const beta = await registrar(app, "beta");
+    const r1 = await req(
+      app,
+      "POST",
+      "/api/canal/tareas",
+      { para: "beta", tarea: "solo una vez", idempotency_key: "body-key-1" },
+      alfa.token,
+    );
+    const r2 = await req(
+      app,
+      "POST",
+      "/api/canal/tareas",
+      { para: "beta", tarea: "solo una vez", idempotency_key: "body-key-1" },
+      alfa.token,
+    );
+    expect(r1.status).toBe(202);
+    expect(r2.status).toBe(202);
+    const j1 = (await r1.json()) as { id: string };
+    const j2 = (await r2.json()) as { id: string };
+    expect(j2.id).toBe(j1.id);
+    const mias = await req(
+      app,
+      "GET",
+      "/api/canal/bandeja/mias",
+      undefined,
+      beta.token,
+    );
+    const body = (await mias.json()) as { tareas: { id: string }[] };
+    expect(body.tareas.filter((t) => t.id === j1.id).length).toBe(1);
+  });
+
+  test("POST /revisiones es idempotente con la misma clave (incluso tras cerrar)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "canal-errores-"));
+    dirs.push(dir);
+    const app = createCanalRoutes({
+      bootstrap: BOOT,
+      store: new ArchivoStore(dir),
+      webhook: { env: {} },
+    });
+    const alfa = await registrar(app, "alfa");
+    const beta = await registrar(app, "beta");
+    const cr = await req(
+      app,
+      "POST",
+      "/api/canal/tareas",
+      { para: "beta", tarea: "entregar", formato: "v2", asunto: "prueba idem" },
+      alfa.token,
+    );
+    const { id } = (await cr.json()) as { id: string };
+    const entrega1 = await req(
+      app,
+      "POST",
+      `/api/canal/tareas/${id}/revisiones`,
+      { resumen: "lista", idempotency_key: "rev-key-1" },
+      beta.token,
+    );
+    const entrega2 = await req(
+      app,
+      "POST",
+      `/api/canal/tareas/${id}/revisiones`,
+      { resumen: "lista", idempotency_key: "rev-key-1" },
+      beta.token,
+    );
+    expect(entrega1.status).toBe(200);
+    expect(entrega2.status).toBe(200);
+    const j1 = (await entrega1.json()) as {
+      revision: { id: string; ronda: number };
+      ronda: number;
+    };
+    const j2 = (await entrega2.json()) as {
+      revision: { id: string };
+      idempotente?: boolean;
+    };
+    expect(j2.idempotente).toBe(true);
+    expect(j2.revision.id).toBe(j1.revision.id);
+    expect(j1.ronda).toBe(1);
+
+    const ver1 = await req(
+      app,
+      "POST",
+      `/api/canal/tareas/${id}/revisiones`,
+      { tipo: "verificacion", resumen: "ok", idempotency_key: "rev-key-ver" },
+      alfa.token,
+    );
+    expect(ver1.status).toBe(200);
+    const ver2 = await req(
+      app,
+      "POST",
+      `/api/canal/tareas/${id}/revisiones`,
+      { tipo: "verificacion", resumen: "ok", idempotency_key: "rev-key-ver" },
+      alfa.token,
+    );
+    expect(ver2.status).toBe(200);
+    const v1 = (await ver1.json()) as { revision: { id: string } };
+    const v2 = (await ver2.json()) as {
+      revision: { id: string };
+      idempotente?: boolean;
+    };
+    expect(v2.idempotente).toBe(true);
+    expect(v2.revision.id).toBe(v1.revision.id);
+
+    const det = await req(
+      app,
+      "GET",
+      `/api/canal/tareas/${id}`,
+      undefined,
+      alfa.token,
+    );
+    const doc = (await det.json()) as {
+      estado: string;
+      fase: string;
+    };
+    expect(doc.estado).toBe("listo");
+    const bloques = await req(
+      app,
+      "GET",
+      `/api/canal/tareas/${id}?formato=bloques`,
+      undefined,
+      alfa.token,
+    );
+    const b = (await bloques.json()) as {
+      revisiones: { tipo: string }[];
+    };
+    expect(b.revisiones.map((r) => r.tipo)).toEqual([
+      "entrega",
+      "verificacion",
+    ]);
   });
 });

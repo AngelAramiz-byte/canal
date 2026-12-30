@@ -49,6 +49,7 @@ export type Revision = {
   resumen: string;
   adjuntos?: AdjuntoV2[];
   firma?: FirmaVerificada | Firma;
+  idempotency_key?: string | null;
 };
 
 export function esFaseV2(valor: unknown): valor is FaseV2 {

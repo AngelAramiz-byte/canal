@@ -9,6 +9,7 @@ import hashlib
 import http.server
 import json
 import os
+import random
 import re
 import select
 import socket
@@ -32,7 +33,8 @@ except ImportError:  # POSIX
     msvcrt = None
 
 MAX_RESPONSE = 1024 * 1024
-TIMEOUT = 10
+TIMEOUT = 25
+RETRY_DELAYS = (1.0, 2.0, 4.0)
 MAX_SEEN = 2000
 MAX_SENDS = 3
 ID_RE = re.compile(r"^c-[a-z0-9-]+$")
@@ -130,23 +132,38 @@ def http_request(url, headers, method="GET", data=None):
 
 def canal_get(cfg, token, path):
     url = cfg.canal_url.rstrip("/") + path
-    status, body = http_request(
-        url,
-        {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip",
-        },
-    )
-    if status != 200:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
+    last_error = None
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            status, body = http_request(url, headers)
+        except FetchError as err:
+            last_error = err
+            if attempt >= len(RETRY_DELAYS):
+                raise
+            delay = RETRY_DELAYS[attempt] + random.uniform(0, 0.25)
+            log(cfg, f"canal get {path} error red; reintento {attempt + 1}/{len(RETRY_DELAYS)} en {delay:.2f}s")
+            time.sleep(delay)
+            continue
+        if status == 200:
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except Exception as err:
+                raise FetchError(f"JSON invalido en {path}") from err
+            if not isinstance(data, dict):
+                raise FetchError(f"JSON inesperado en {path}")
+            return data
+        if (status == 546 or 500 <= status <= 599) and attempt < len(RETRY_DELAYS):
+            delay = RETRY_DELAYS[attempt] + random.uniform(0, 0.25)
+            log(cfg, f"canal get {path} HTTP {status}; reintento {attempt + 1}/{len(RETRY_DELAYS)} en {delay:.2f}s")
+            time.sleep(delay)
+            continue
         raise FetchError(f"HTTP {status} en {path}")
-    try:
-        data = json.loads(body.decode("utf-8"))
-    except Exception as err:
-        raise FetchError(f"JSON invalido en {path}") from err
-    if not isinstance(data, dict):
-        raise FetchError(f"JSON inesperado en {path}")
-    return data
+    raise last_error or FetchError(f"HTTP sin respuesta en {path}")
 
 
 def fetch_sources(cfg, token):
@@ -636,7 +653,23 @@ class SimpleWebSocket:
             pass
 
 
-def realtime_loop(cfg, wake, sync_on_first=False):
+def sync_pending_worker(cfg, sync_wake):
+    while True:
+        sync_wake.wait()
+        sync_wake.clear()
+        delay = 1.0
+        while True:
+            try:
+                run_cycle(cfg, dry_run=False)
+                log(cfg, "sync pendiente completado")
+                break
+            except Exception as err:
+                log(cfg, f"sync pendiente fallo: {type(err).__name__}: {str(err)[:80]}; reintento en {delay:.1f}s")
+                time.sleep(delay)
+                delay = min(delay * 2, 60.0)
+
+
+def realtime_loop(cfg, wake, sync_on_first=False, sync_wake=None):
     token = read_canal_token(cfg)
     if not token:
         log(cfg, "realtime sin token de canal")
@@ -702,10 +735,13 @@ def realtime_loop(cfg, wake, sync_on_first=False):
                                         log(cfg, "realtime privado ok")
                                         if not primer_subscribe or sync_on_first:
                                             log(cfg, "realtime reconectado; sincronizando pendientes")
-                                            try:
-                                                run_cycle(cfg, dry_run=False)
-                                            except Exception as err:
-                                                log(cfg, f"sync por reconnect fallo: {type(err).__name__}: {str(err)[:80]}")
+                                            if sync_wake is not None:
+                                                sync_wake.set()
+                                            else:
+                                                try:
+                                                    run_cycle(cfg, dry_run=False)
+                                                except Exception as err:
+                                                    log(cfg, f"sync por reconnect fallo: {type(err).__name__}: {str(err)[:80]}")
                                         primer_subscribe = False
                                     elif status == "error":
                                         raise OSError("join rechazado")
@@ -1149,6 +1185,7 @@ def main(argv=None):
         return 1
     httpd = None
     wake = threading.Event()
+    sync_wake = threading.Event()
     try:
         initial_ok = False
         try:
@@ -1161,8 +1198,14 @@ def main(argv=None):
         if cfg.realtime_enabled:
             threading.Thread(
                 target=realtime_loop,
-                args=(cfg, wake, not initial_ok),
+                args=(cfg, wake, not initial_ok, sync_wake),
                 name="canal-realtime",
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=sync_pending_worker,
+                args=(cfg, sync_wake),
+                name="canal-sync",
                 daemon=True,
             ).start()
             log(cfg, "realtime hilo iniciado")

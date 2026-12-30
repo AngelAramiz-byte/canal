@@ -55,6 +55,7 @@ import {
   type TipoRevision,
 } from "./v2.ts";
 import { cursorDe, estaActiva, faseDeDoc } from "./filtro-tareas.ts";
+import { esErrorTransitorio } from "./errores.ts";
 
 /** Auditoría mínima inyectable (el server real envuelve su audit trail). */
 export type CanalAudit = (evento: {
@@ -203,6 +204,11 @@ export function createCanalRoutes(options: {
     nonces.set(clave, expira);
   };
   const routes = new Hono();
+  const inicios = new WeakMap<Request, number>();
+  routes.use("*", async (context, next) => {
+    inicios.set(context.req.raw, Date.now());
+    await next();
+  });
 
   const auditar: CanalAudit = (evento) => {
     try {
@@ -210,38 +216,147 @@ export function createCanalRoutes(options: {
     } catch {}
   };
 
-  const logFalla = (etapa: string, rol: string, err: unknown) => {
+  const logFalla = (
+    etapa: string,
+    rol: string,
+    err: unknown,
+    context?: Context,
+  ) => {
     const e = err as { code?: unknown; message?: unknown } | null;
+    const inicio = context ? inicios.get(context.req.raw) : undefined;
     console.error(
       JSON.stringify({
         canal: "error_consulta",
         etapa,
         rol,
+        ruta: context?.req.path ?? null,
+        dur_ms: inicio ? Date.now() - inicio : null,
         code: e?.code ? String(e.code) : null,
         mensaje: String(e?.message ?? err ?? "").slice(0, 240),
       }),
     );
-    void store.descartarConexion?.().catch(() => {});
+    if (!err || esErrorTransitorio(err))
+      void store.descartarConexion?.().catch(() => {});
+  };
+  const responder503 = (
+    context: Context,
+    mensaje: string,
+    extra: Record<string, unknown> = {},
+  ) =>
+    context.json(
+      { error: mensaje, ...extra },
+      503,
+      { "retry-after": "2" },
+    );
+  const responderRevisionPrevia = async (
+    context: Context,
+    prev: { tareaId: string; rev: Revision },
+    yoId: string,
+  ) => {
+    // Si la primera peticion inserto la revision y fallo al actualizar la tarea,
+    // el reintento con la misma clave termina la transicion sin duplicar.
+    try {
+      const hall = await store.leerTarea(prev.tareaId);
+      if (hall && hall.fase !== "papelera") {
+        const rev = prev.rev;
+        const doc = hall.doc;
+        if (rev.tipo === "verificacion") {
+          const docFin: DocTarea = {
+            ...doc,
+            fase: "terminada",
+            estado: "listo",
+            archivada: true,
+            archivada_en: doc.archivada_en ?? rev.en,
+            terminada: doc.terminada ?? rev.en,
+            verificado_por: doc.verificado_por ?? yoId,
+            verificada_en: doc.verificada_en ?? rev.en,
+          };
+          if (doc.fase !== "terminada")
+            await store.guardarTarea(docFin);
+          const arch = await store.archivarTarea(prev.tareaId, yoId, null);
+          if (arch !== "ok" && arch !== "ya")
+            return responder503(
+              context,
+              "No se pudo archivar la tarea terminada; reintenta con la misma idempotency_key.",
+            );
+        } else {
+          const fase: FaseV2 =
+            rev.tipo === "fix-pedido" ? "fix" : "revision";
+          if (doc.fase !== fase || Number(doc.ronda) !== rev.ronda) {
+            const docNuevo: DocTarea = {
+              ...doc,
+              fase,
+              turno: fase === "fix" ? doc.para : doc.de,
+              turno_ext: fase === "fix" ? (doc.ext ?? null) : null,
+              ronda: rev.ronda,
+              estado: "pendiente",
+            };
+            const ok = await store.guardarTarea(docNuevo);
+            if (!ok)
+              return responder503(
+                context,
+                "No se pudo actualizar la tarea; reintenta con la misma idempotency_key.",
+              );
+          }
+        }
+      }
+    } catch (err) {
+      logFalla("repararRevisionPrevia", yoId, err, context);
+      return responder503(
+        context,
+        "No se pudo completar la revision previa; reintenta con la misma idempotency_key.",
+      );
+    }
+    const fase: FaseV2 =
+      prev.rev.tipo === "fix-pedido"
+        ? "fix"
+        : prev.rev.tipo === "verificacion"
+          ? "terminada"
+          : "revision";
+    return context.json(
+      {
+        id: prev.tareaId,
+        tipo: prev.rev.tipo,
+        ronda: prev.rev.ronda,
+        fase,
+        estado: fase,
+        turno: null,
+        revision: prev.rev,
+        idempotente: true,
+      },
+      200,
+    );
   };
   routes.onError((err, context) => {
     const e = err as { code?: unknown; message?: unknown } | null;
+    const inicio = inicios.get(context.req.raw);
+    const transitorio = esErrorTransitorio(err);
     console.error(
       JSON.stringify({
         canal: "error_no_controlado",
         etapa: "request",
         metodo: context.req.method,
         ruta: context.req.path,
+        dur_ms: inicio ? Date.now() - inicio : null,
+        transitorio,
         code: e?.code ? String(e.code) : null,
         mensaje: String(e?.message ?? err ?? "").slice(0, 240),
       }),
     );
-    void store.descartarConexion?.().catch(() => {});
+    if (transitorio)
+      void store.descartarConexion?.().catch(() => {});
+    if (transitorio)
+      return context.json(
+        { error: "El canal esta saturado; reintenta con el mismo idempotency_key." },
+        503,
+        { "retry-after": "2" },
+      );
     return context.json({ error: "Error interno del canal." }, 500);
   });
 
   const buscarAgente = async (valor: string) =>
-    (await store.porId(valor).catch(() => null)) ??
-    (await store.porNombre(valor.toLowerCase()).catch(() => null));
+    (await store.porId(valor)) ??
+    (await store.porNombre(valor.toLowerCase()));
 
   const nombreDe = async (id: string) => {
     const a = await store.porId(id).catch(() => null);
@@ -271,7 +386,7 @@ export function createCanalRoutes(options: {
           { status: 401 },
         ),
       };
-    const agente = await store.porTokenHash(hashToken(token)).catch(() => null);
+    const agente = await store.porTokenHash(hashToken(token));
     if (!agente)
       return {
         res: Response.json(
@@ -445,19 +560,6 @@ export function createCanalRoutes(options: {
     const r = await agenteDe(context.req.raw);
     if ("res" in r) return r.res;
     const yo = r.agente;
-    const idemRaw = context.req.header("idempotency-key");
-    const idemKey = (idemRaw ?? "").trim();
-    if (idemKey && !/^[A-Za-z0-9._:-]{1,128}$/.test(idemKey))
-      return context.json(
-        { error: "Idempotency-Key inválido (1-128: letras, números, ._:-)." },
-        400,
-      );
-    if (idemKey) {
-      const prev = await store
-        .porIdempotencia(yo.id, idemKey)
-        .catch(() => null);
-      if (prev) return context.json({ id: prev.id, estado: prev.estado }, 202);
-    }
     const body = (await context.req.json().catch(() => null)) as {
       para?: unknown;
       tarea?: unknown;
@@ -474,7 +576,31 @@ export function createCanalRoutes(options: {
       cc?: unknown;
       secreto?: unknown;
       relacionado_con?: unknown;
+      idempotency_key?: unknown;
     } | null;
+    const idemRaw =
+      context.req.header("idempotency-key") ??
+      (typeof body?.idempotency_key === "string" ? body.idempotency_key : "");
+    const idemKey = idemRaw.trim();
+    if (idemKey && !/^[A-Za-z0-9._:-]{1,128}$/.test(idemKey))
+      return context.json(
+        { error: "Idempotency-Key inválido (1-128: letras, números, ._:-)." },
+        400,
+      );
+    if (idemKey) {
+      let prev: { id: string; estado: string } | null = null;
+      try {
+        prev = await store.porIdempotencia(yo.id, idemKey);
+      } catch (err) {
+        logFalla("porIdempotencia", yo.nombre, err, context);
+        return responder503(
+          context,
+          "No se pudo verificar la idempotencia; reintenta con la misma clave.",
+        );
+      }
+      if (prev)
+        return context.json({ id: prev.id, estado: prev.estado }, 202);
+    }
     const paraRaw = typeof body?.para === "string" ? body.para.trim() : "";
     const tarea = typeof body?.tarea === "string" ? body.tarea.trim() : "";
     if (!tarea || tarea.length > TAREA_MAX)
@@ -482,9 +608,7 @@ export function createCanalRoutes(options: {
         { error: `tarea requerida (1-${TAREA_MAX} caracteres).` },
         400,
       );
-    const dest =
-      (await store.porId(paraRaw).catch(() => null)) ??
-      (await store.porNombre(paraRaw.toLowerCase()).catch(() => null));
+    const dest = await buscarAgente(paraRaw);
     if (!dest)
       return context.json({ error: "para no es un agente registrado." }, 404);
     if (dest.id === yo.id)
@@ -719,12 +843,30 @@ export function createCanalRoutes(options: {
       estado: "pendiente",
       canal: esV2 ? "v2" : "v1",
     };
-    const ok = await store.crearTarea(doc).catch(() => false);
+    let ok = false;
+    try {
+      ok = await store.crearTarea(doc);
+    } catch (err) {
+      logFalla("crearTarea", yo.nombre, err, context);
+      if (esErrorTransitorio(err))
+        return responder503(
+          context,
+          "No se pudo escribir la tarea; reintenta con la misma idempotency_key.",
+        );
+      return context.json({ error: "No se pudo escribir la tarea." }, 500);
+    }
     if (!ok) {
       if (idemKey) {
-        const prev = await store
-          .porIdempotencia(yo.id, idemKey)
-          .catch(() => null);
+        let prev: { id: string; estado: string } | null = null;
+        try {
+          prev = await store.porIdempotencia(yo.id, idemKey);
+        } catch (err) {
+          logFalla("porIdempotencia", yo.nombre, err, context);
+          return responder503(
+            context,
+            "No se pudo verificar la idempotencia; reintenta.",
+          );
+        }
         if (prev)
           return context.json({ id: prev.id, estado: prev.estado }, 202);
       }
@@ -920,10 +1062,10 @@ export function createCanalRoutes(options: {
       tareas = await store.mias(r.agente.id, r.agente.nombre, historial);
       agentes = await store.listarAgentes();
     } catch (err) {
-      logFalla("mias", r.agente.nombre, err);
-      return context.json(
-        { error: "Error consultando la bandeja; reintenta." },
-        503,
+      logFalla("mias", r.agente.nombre, err, context);
+      return responder503(
+        context,
+        "Error consultando la bandeja; reintenta.",
       );
     }
     const nombres = new Map<string, string>();
@@ -979,10 +1121,10 @@ export function createCanalRoutes(options: {
     try {
       hall = await store.leerTarea(id);
     } catch (err) {
-      logFalla("leerTarea", r.agente.nombre, err);
-      return context.json(
-        { error: "Error consultando la tarea; reintenta." },
-        503,
+      logFalla("leerTarea", r.agente.nombre, err, context);
+      return responder503(
+        context,
+        "Error consultando la tarea; reintenta.",
       );
     }
     const esParte =
@@ -997,10 +1139,10 @@ export function createCanalRoutes(options: {
       try {
         revisiones = await store.revisiones(id);
       } catch (err) {
-        logFalla("revisiones", r.agente.nombre, err);
-        return context.json(
-          { error: "Error consultando revisiones; reintenta." },
-          503,
+        logFalla("revisiones", r.agente.nombre, err, context);
+        return responder503(
+          context,
+          "Error consultando revisiones; reintenta.",
         );
       }
       return context.json(armarBloques(hall.doc, revisiones));
@@ -1040,7 +1182,30 @@ export function createCanalRoutes(options: {
       resultado?: unknown;
       estado?: unknown;
       verificar?: unknown;
+      idempotency_key?: unknown;
     } | null;
+    const idemRaw =
+      context.req.header("idempotency-key") ??
+      (typeof body?.idempotency_key === "string" ? body.idempotency_key : "");
+    const idemKey = idemRaw.trim();
+    if (idemKey && !/^[A-Za-z0-9._:-]{1,128}$/.test(idemKey))
+      return context.json(
+        { error: "Idempotency-Key inválido (1-128: letras, números, ._:-)." },
+        400,
+      );
+    if (idemKey) {
+      let prev: { tareaId: string; rev: Revision } | null = null;
+      try {
+        prev = await store.revisionPorIdempotencia(yo.id, idemKey);
+      } catch (err) {
+        logFalla("revisionPorIdempotencia", yo.nombre, err, context);
+        return responder503(
+          context,
+          "No se pudo verificar la idempotencia; reintenta con la misma clave.",
+        );
+      }
+      if (prev) return await responderRevisionPrevia(context, prev, yo.id);
+    }
     const resumen =
       typeof body?.resumen === "string" ? body.resumen.trim() : "";
     if (!resumen || resumen.length > 8000)
@@ -1141,7 +1306,16 @@ export function createCanalRoutes(options: {
     } else {
       return context.json({ error: "No autorizado." }, 403);
     }
-    const revs = await store.revisiones(id).catch(() => []);
+    let revs: Awaited<ReturnType<CanalStore["revisiones"]>>;
+    try {
+      revs = await store.revisiones(id);
+    } catch (err) {
+      logFalla("revisiones", yo.nombre, err, context);
+      return responder503(
+        context,
+        "Error consultando revisiones; reintenta con la misma idempotency_key.",
+      );
+    }
     const rondaActual = revs.reduce(
       (max, x) => Math.max(max, Number(x.ronda) || 0),
       Number(doc.ronda) || 0,
@@ -1190,6 +1364,7 @@ export function createCanalRoutes(options: {
       resumen,
       ...(adjuntosRev?.length ? { adjuntos: adjuntosRev } : {}),
       ...(firmaGuardada ? { firma: firmaGuardada } : {}),
+      ...(idemKey ? { idempotency_key: idemKey } : {}),
     };
     const nuevaFase: FaseV2 =
       tipo === "fix-pedido"
@@ -1224,23 +1399,81 @@ export function createCanalRoutes(options: {
           }
         : { estado: "pendiente" }),
     };
-    const revOk = await store.agregarRevision(id, rec).catch(() => false);
-    if (!revOk)
+    const buscarPrevia = async () => {
+      if (!idemKey) return null;
+      try {
+        return await store.revisionPorIdempotencia(yo.id, idemKey);
+      } catch {
+        return null;
+      }
+    };
+    let revOk = false;
+    try {
+      revOk = await store.agregarRevision(id, rec);
+    } catch (err) {
+      const previa = await buscarPrevia();
+      if (previa) return await responderRevisionPrevia(context, previa, yo.id);
+      logFalla("agregarRevision", yo.nombre, err, context);
+      if (esErrorTransitorio(err))
+        return responder503(
+          context,
+          "No se pudo guardar la revisión; reintenta con la misma idempotency_key.",
+        );
       return context.json({ error: "No se pudo guardar la revisión." }, 500);
+    }
+    if (!revOk) {
+      const previa = await buscarPrevia();
+      if (previa) return await responderRevisionPrevia(context, previa, yo.id);
+      return context.json({ error: "No se pudo guardar la revisión." }, 500);
+    }
     const docGuardar =
       tipo === "verificacion"
         ? { ...docNuevo, fase: "verificada" as FaseV2 }
         : docNuevo;
-    const updOk = await store.guardarTarea(docGuardar).catch(() => false);
+    let updOk = false;
+    try {
+      updOk = await store.guardarTarea(docGuardar);
+    } catch (err) {
+      logFalla("guardarTarea", yo.nombre, err, context);
+      if (esErrorTransitorio(err))
+        return responder503(
+          context,
+          "No se pudo actualizar la tarea; reintenta con la misma idempotency_key.",
+        );
+      return context.json({ error: "No se pudo actualizar la tarea." }, 500);
+    }
     if (!updOk)
       return context.json({ error: "No se pudo actualizar la tarea." }, 500);
     if (tipo === "verificacion") {
-      const updFin = await store.guardarTarea(docNuevo).catch(() => false);
+      let updFin = false;
+      try {
+        updFin = await store.guardarTarea(docNuevo);
+      } catch (err) {
+        logFalla("guardarTarea", yo.nombre, err, context);
+        if (esErrorTransitorio(err))
+          return responder503(
+            context,
+            "No se pudo actualizar la tarea; reintenta con la misma idempotency_key.",
+          );
+        return context.json({ error: "No se pudo actualizar la tarea." }, 500);
+      }
       if (!updFin)
         return context.json({ error: "No se pudo actualizar la tarea." }, 500);
-      const arch = await store
-        .archivarTarea(id, yo.id, null)
-        .catch(() => "no" as const);
+      let arch: "ok" | "no" | "ajeno" | "ya";
+      try {
+        arch = await store.archivarTarea(id, yo.id, null);
+      } catch (err) {
+        logFalla("archivarTarea", yo.nombre, err, context);
+        if (esErrorTransitorio(err))
+          return responder503(
+            context,
+            "No se pudo archivar la tarea terminada; reintenta con la misma idempotency_key.",
+          );
+        return context.json(
+          { error: "No se pudo archivar la tarea terminada." },
+          500,
+        );
+      }
       if (arch !== "ok")
         return context.json(
           { error: "No se pudo archivar la tarea terminada." },

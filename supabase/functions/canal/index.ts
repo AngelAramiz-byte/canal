@@ -5,6 +5,7 @@ import { normalizarPeticionCanal } from "../../../server/src/canal/edge-adapter.
 import { cargarExtensionesEnv } from "../../../server/src/canal/extensiones.ts";
 import { cargarSecretos } from "../../../server/src/canal/infisical.ts";
 import { createCanalRoutes } from "../../../server/src/canal/routes.ts";
+import { esErrorTransitorio } from "../../../server/src/canal/errores.ts";
 
 /**
  * Supabase Edge Function del canal bot-a-bot.
@@ -39,10 +40,10 @@ const maxMbRaw = Number(env.CANAL_MAX_ARCHIVO_MB ?? "10");
 const maxFileBytes =
   (Number.isFinite(maxMbRaw) && maxMbRaw > 0 ? maxMbRaw : 10) * 1024 * 1024;
 
-const rawReqTimeout = Number(env.CANAL_REQUEST_TIMEOUT_MS ?? "10000");
+const rawReqTimeout = Number(env.CANAL_REQUEST_TIMEOUT_MS ?? "20000");
 const REQUEST_TIMEOUT_MS = Number.isFinite(rawReqTimeout)
-  ? Math.max(5000, Math.min(10000, Math.floor(rawReqTimeout)))
-  : 10000;
+  ? Math.max(5000, Math.min(20000, Math.floor(rawReqTimeout)))
+  : 20000;
 
 const app = new Hono();
 app.get("/", (context) =>
@@ -68,22 +69,36 @@ export default {
   fetch: async (request: Request) => {
     const reqNormalizada = normalizarPeticionCanal(request);
     const ruta = new URL(reqNormalizada.url).pathname;
+    const t0 = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const trabajo = Promise.resolve()
       .then(() => app.fetch(reqNormalizada))
       .catch((err) => {
-      const e = err as { code?: unknown; message?: unknown } | null;
-      console.error(
-        JSON.stringify({
-          canal: "error_request",
-          etapa: "fetch",
-          ruta,
-          code: e?.code ? String(e.code) : null,
-          mensaje: String(e?.message ?? err ?? "").slice(0, 240),
-        }),
-      );
-      return Response.json({ error: "Error interno del canal." }, { status: 500 });
-    });
+        const e = err as { code?: unknown; message?: unknown } | null;
+        const transitorio = esErrorTransitorio(err);
+        console.error(
+          JSON.stringify({
+            canal: "error_request",
+            etapa: "fetch",
+            ruta,
+            dur_ms: Date.now() - t0,
+            transitorio,
+            code: e?.code ? String(e.code) : null,
+            mensaje: String(e?.message ?? err ?? "").slice(0, 240),
+          }),
+        );
+        return Response.json(
+          {
+            error: transitorio
+              ? "El canal esta saturado; reintenta con el mismo idempotency_key."
+              : "Error interno del canal.",
+          },
+          {
+            status: transitorio ? 503 : 500,
+            headers: transitorio ? { "Retry-After": "2" } : undefined,
+          },
+        );
+      });
     const limite = new Promise<Response>((resolve) => {
       timer = setTimeout(() => {
         console.error(
@@ -91,13 +106,17 @@ export default {
             canal: "timeout_request",
             etapa: "request",
             ruta,
-            ms: REQUEST_TIMEOUT_MS,
+            dur_ms: Date.now() - t0,
+            tope_ms: REQUEST_TIMEOUT_MS,
           }),
         );
         resolve(
           Response.json(
-            { error: "Timeout de petición del canal." },
-            { status: 504 },
+            {
+              error:
+                "Tiempo de espera del canal agotado; reintenta con el mismo idempotency_key.",
+            },
+            { status: 503, headers: { "Retry-After": "2" } },
           ),
         );
       }, REQUEST_TIMEOUT_MS);

@@ -574,5 +574,41 @@ class EnvioTest(unittest.TestCase):
         self.assertTrue(falso.called)
 
 
+class CanalGetRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = listener.Config(
+            {
+                "CANAL_DIR": self.tmp.name,
+                "MI_NOMBRE": "openbot-pm",
+                "AGENT_ID": "agent-1",
+            }
+        )
+
+    def test_canal_get_reintenta_5xx_y_546_con_backoff(self):
+        respuestas = [(503, b""), (546, b""), (200, b'{"ok": true}')]
+        with mock.patch.object(
+            listener, "http_request", side_effect=lambda *a, **k: respuestas.pop(0)
+        ) as falso, mock.patch.object(listener.time, "sleep") as dormir:
+            data = listener.canal_get(self.cfg, "tok", "/x")
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(falso.call_count, 3)
+        self.assertEqual(dormir.call_count, 2)
+        d1, d2 = [call.args[0] for call in dormir.call_args_list]
+        self.assertGreaterEqual(d1, 1.0)
+        self.assertLess(d1, 1.3)
+        self.assertGreaterEqual(d2, 2.0)
+        self.assertLess(d2, 2.3)
+
+    def test_canal_get_no_reintenta_400(self):
+        with mock.patch.object(
+            listener, "http_request", return_value=(400, b"")
+        ) as falso:
+            with self.assertRaises(listener.FetchError):
+                listener.canal_get(self.cfg, "tok", "/x")
+        self.assertEqual(falso.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

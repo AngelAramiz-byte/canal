@@ -200,10 +200,35 @@ export class ArchivoStore implements CanalStore {
   async agregarRevision(tareaId: string, rev: Revision) {
     const actuales = await this.revisiones(tareaId);
     if (actuales.some((r) => r.id === rev.id)) return false;
+    if (
+      rev.idempotency_key &&
+      actuales.some(
+        (r) => r.por === rev.por && r.idempotency_key === rev.idempotency_key,
+      )
+    )
+      return false;
     actuales.push(rev);
     mkdirSync(this.dir, { recursive: true });
     writeFileSync(this.paths(tareaId).rev, JSON.stringify(actuales, null, 2));
     return true;
+  }
+  async revisionPorIdempotencia(por: string, clave: string) {
+    let archivos: string[] = [];
+    try {
+      archivos = readdirSync(this.dir);
+    } catch {
+      return null;
+    }
+    for (const f of archivos) {
+      if (!f.endsWith(".revisiones.json")) continue;
+      const tareaId = f.slice(0, -".revisiones.json".length);
+      const revs = await this.revisiones(tareaId);
+      const rev = revs.find(
+        (r) => r.por === por && r.idempotency_key === clave,
+      );
+      if (rev) return { tareaId, rev };
+    }
+    return null;
   }
   private esParte(
     doc: DocTarea,
