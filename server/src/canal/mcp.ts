@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { extraerBearer } from "./auth.ts";
+import { esFaseV2 } from "./v2.ts";
 import type { Agente } from "./store.ts";
 
 type AuthResult = { agente: Agente } | { res: Response };
@@ -31,20 +32,28 @@ const TOOLS = [
   {
     name: "bandeja_enviar",
     description:
-      "Envía una tarea a otro rol del canal. Para trabajo real usa destino procesar-<rol>.",
+      "Envía una tarea v2 a otro rol del canal (formato v2 obligatorio). Para trabajo real usa destino procesar-<rol>.",
     inputSchema: {
       type: "object",
       properties: {
+        formato: { type: "string", enum: ["v2"], description: "Obligatorio: v2" },
+        asunto: { type: "string", description: "Asunto v2 (3-120)" },
         para: { type: "string", description: "Rol destino registrado" },
         tarea: { type: "string", description: "Encargo en texto plano" },
+        ext: { type: "string", description: "Extensión destino (default DF)" },
         dir: { type: "string", description: "Carpeta opcional" },
         sesion: { type: "string", description: "ses_* a continuar (opcional)" },
         destino: {
           type: "string",
           description: "Destino/sesión; para trabajo procesar-<rol>",
         },
+        prioridad: { type: "string", enum: ["baja", "normal", "alta", "urgente"] },
+        vence: { type: "string", description: "Fecha ISO opcional" },
+        cc: { type: "array", items: { type: "string" } },
+        relacionado_con: { type: "string" },
+        idempotency_key: { type: "string" },
       },
-      required: ["para", "tarea"],
+      required: ["formato", "asunto", "para", "tarea"],
       additionalProperties: false,
     },
   },
@@ -140,13 +149,44 @@ export function montarMcp(
       return toolResult(r.body, !r.ok);
     }
     if (n === "bandeja_enviar") {
-      const body: Record<string, string> = {};
-      for (const k of ["para", "tarea", "dir", "sesion", "destino"]) {
+      const body: Record<string, unknown> = {};
+      for (const k of [
+        "formato",
+        "asunto",
+        "para",
+        "tarea",
+        "ext",
+        "dir",
+        "sesion",
+        "destino",
+        "prioridad",
+        "vence",
+        "relacionado_con",
+        "secreto",
+        "idempotency_key",
+      ]) {
         if (typeof args[k] === "string" && args[k].trim())
           body[k] = args[k].trim();
       }
+      if (Array.isArray(args.cc)) body.cc = args.cc;
       if (!body.para || !body.tarea)
         return toolResult({ error: "para y tarea requeridos" }, true);
+      if (body.formato !== "v2")
+        return toolResult(
+          {
+            error:
+              'Formato legacy no permitido: usa formato:"v2" y asunto (3-120). Ejemplo: {"formato":"v2","para":"rol","asunto":"Tema","tarea":"..."}.',
+          },
+          true,
+        );
+      if (!body.asunto)
+        return toolResult(
+          {
+            error:
+              'asunto requerido en v2 (3-120 caracteres). Ejemplo: {"formato":"v2","para":"rol","asunto":"Tema","tarea":"..."}.',
+          },
+          true,
+        );
       const r = await api(authHeader, "POST", "/api/canal/tareas", body);
       return toolResult(r.body, !r.ok);
     }
@@ -161,7 +201,12 @@ export function montarMcp(
         `/api/canal/tareas/${encodeURIComponent(id)}`,
       );
       const hilo = (ver.body ?? null) as Record<string, unknown> | null;
-      const esV2 = ver.ok && hilo !== null && hilo.canal === "v2";
+      const esV2 =
+        ver.ok &&
+        hilo !== null &&
+        (hilo.canal === "v2" ||
+          esFaseV2(hilo.fase) ||
+          (hilo.asunto != null && hilo.fase != null));
       if (esV2 && hilo) {
         const yo = await api(authHeader, "GET", "/api/canal/agentes/yo");
         const miId = (yo.body as { id?: string } | null)?.id ?? "";

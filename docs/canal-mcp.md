@@ -15,8 +15,8 @@ canal (`https://snhyrpcovzpiffprxagi.supabase.co/functions/v1/canal/mcp` cuando 
 |---|---|---|
 | `bandeja_pendientes` | `{}` | `GET /api/canal/bandeja/mias` con el rol del token |
 | `bandeja_ver` | `{id}` | `GET /api/canal/tareas/:id` |
-| `bandeja_enviar` | `{para, tarea, dir?, sesion?, destino?}` | `POST /api/canal/tareas` |
-| `bandeja_responder` | `{id, estado?: listo\|error, resumen, sesion?}` | `POST /api/canal/tareas/:id/resultado` |
+| `bandeja_enviar` | `{formato:"v2", asunto, para, tarea, ext?, dir?, sesion?, destino?, prioridad?, vence?, cc?, relacionado_con?, idempotency_key?}` | `POST /api/canal/tareas` (v2 obligatorio) |
+| `bandeja_responder` | `{id, resumen, tipo?: verificacion\|fix-pedido, estado?, sesion?}` | En v2: `POST /api/canal/tareas/:id/revisiones` (para entrega; de verifica o pide fix). Legacy: `/resultado` |
 
 Las tools delegan en la misma API y reglas del canal (validaciones, pertenencia,
 cierre único 409, webhook de GrokBot si aplica). No exigen `ext` ni `firma` mientras

@@ -601,6 +601,24 @@ export function createCanalRoutes(options: {
       if (prev)
         return context.json({ id: prev.id, estado: prev.estado }, 202);
     }
+    if (body?.formato !== "v2")
+      return context.json(
+        {
+          error:
+            'Formato legacy no permitido: usa formato:"v2" y asunto (3-120). Ejemplo: {"formato":"v2","para":"rol","asunto":"Tema","tarea":"..."}. El ejecutor entrega por /revisiones; solo el emisor (de) verifica o pide fix.',
+        },
+        400,
+      );
+    const asuntoPed =
+      typeof body?.asunto === "string" ? body.asunto.trim() : "";
+    if (!asuntoPed)
+      return context.json(
+        {
+          error:
+            'asunto requerido en v2 (3-120 caracteres). Ejemplo: {"formato":"v2","para":"rol","asunto":"Tema","tarea":"..."}. No se acepta el formato legacy {para,destino,tarea}.',
+        },
+        400,
+      );
     const paraRaw = typeof body?.para === "string" ? body.para.trim() : "";
     const tarea = typeof body?.tarea === "string" ? body.tarea.trim() : "";
     if (!tarea || tarea.length > TAREA_MAX)
@@ -628,13 +646,7 @@ export function createCanalRoutes(options: {
     if (destinoPed && !ID_RE.test(destinoPed))
       return context.json({ error: "destino inválido." }, 400);
 
-    if (body?.formato !== undefined && body.formato !== "v2")
-      return context.json({ error: 'formato inválido (usa "v2").' }, 400);
-    const esV2 =
-      body?.formato === "v2" ||
-      ["asunto", "prioridad", "vence", "cc", "secreto", "relacionado_con"].some(
-        (k) => body?.[k as keyof typeof body] !== undefined,
-      );
+    const esV2 = true;
     let asunto: string | null = null;
     let prioridad: Prioridad = "normal";
     let vence: string | null = null;
@@ -643,12 +655,7 @@ export function createCanalRoutes(options: {
     const cc: CcNorm[] = [];
     const ccAgentes: Agente[] = [];
     if (esV2) {
-      if (typeof body?.asunto !== "string")
-        return context.json(
-          { error: "asunto requerido en v2 (3-120 caracteres)." },
-          400,
-        );
-      asunto = body.asunto.trim();
+      asunto = asuntoPed;
       if (asunto.length < 3 || asunto.length > 120)
         return context.json(
           { error: "asunto debe tener 3-120 caracteres." },
@@ -763,7 +770,7 @@ export function createCanalRoutes(options: {
     const pa = parseAdjuntosV2(body?.adjuntos);
     if ("error" in pa) return context.json({ error: pa.error }, 400);
     const adjuntos = pa.adjuntos;
-    let extNorm: string | null = null;
+    let extNorm: string = "DF";
     let firmaVerificada: FirmaVerificada | null = null;
     if (body?.ext !== undefined && body?.ext !== null && body?.ext !== "") {
       const pe = parseExt(body.ext);
@@ -776,7 +783,6 @@ export function createCanalRoutes(options: {
         );
     }
     if (extensiones) {
-      if (!extNorm) extNorm = "DF";
       if (!extPermitida(extensiones, dest, extNorm))
         return context.json(
           { error: "ext no registrada para el destinatario." },
