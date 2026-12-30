@@ -185,9 +185,11 @@ async function ejecutar(
         `No crees tareas nuevas salvo que la tarea original lo requiera.\n\nEncargo:\n${tarea.slice(0, 4000)}`
       : `PROCESA el hilo ${id} del canal. Primero léelo con bandeja_ver (si tienes el MCP bandeja) ` +
         `o con: bash "${CANAL_VM}" ver ${id}. ` +
-        `Ejecuta lo que pide. Al terminar, ciérralo con bandeja_responder (estado listo, resumen corto y verificable) ` +
-        `o, si no tienes ese MCP, con: bash "${CANAL_VM}" cerrar ${id} "resumen". Si no puedes ejecutarlo, ` +
-        `ciérralo con estado error y el motivo. No crees tareas nuevas, no delegues.\n\n` +
+        `Ejecuta lo que pide. Al terminar: si el hilo es v2 (tiene fase/asunto/canal v2), NO uses /resultado ni cierre legacy; ` +
+        `entrega con POST ${CANAL}/api/canal/tareas/${id}/revisiones {"resumen":"<entrega corta y verificable>"} ` +
+        `(o bash "${CANAL_VM}" entregar ${id} "resumen"); solo el emisor (de) verifica o pide fix por /revisiones. ` +
+        `Si es legacy, ciérralo con bandeja_responder o bash "${CANAL_VM}" cerrar ${id} "resumen". ` +
+        `Si no puedes ejecutarlo, responde con el motivo. No crees tareas nuevas, no delegues.\n\n` +
         `Encargo:\n${tarea.slice(0, 6000)}`);
 
   // Preferimos el servidor de la app (la UI refresca sola); si falla,

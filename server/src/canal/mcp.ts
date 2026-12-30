@@ -51,7 +51,7 @@ const TOOLS = [
   {
     name: "bandeja_responder",
     description:
-      "Cierra una tarea que va para mí con estado listo o error y resumen. Falla si ya está cerrada o no es para mí.",
+      "Legacy: cierra con estado listo/error. En v2: para entrega con resumen; de indica tipo verificacion o fix-pedido.",
     inputSchema: {
       type: "object",
       properties: {
@@ -59,6 +59,11 @@ const TOOLS = [
         estado: { type: "string", enum: ["listo", "error"] },
         resumen: { type: "string" },
         sesion: { type: "string", description: "Mi ses_* (opcional)" },
+        tipo: {
+          type: "string",
+          enum: ["verificacion", "fix-pedido"],
+          description: "Solo v2 y rol de: verifica o pide correccion",
+        },
       },
       required: ["id", "resumen"],
       additionalProperties: false,
@@ -150,6 +155,57 @@ export function montarMcp(
       const resumen = texto(args.resumen, 8000);
       if (!id || !resumen)
         return toolResult({ error: "id y resumen requeridos" }, true);
+      const ver = await api(
+        authHeader,
+        "GET",
+        `/api/canal/tareas/${encodeURIComponent(id)}`,
+      );
+      const hilo = (ver.body ?? null) as Record<string, unknown> | null;
+      const esV2 = ver.ok && hilo !== null && hilo.canal === "v2";
+      if (esV2 && hilo) {
+        const yo = await api(authHeader, "GET", "/api/canal/agentes/yo");
+        const miId = (yo.body as { id?: string } | null)?.id ?? "";
+        const faseV2 = String(hilo.fase ?? hilo.estado ?? "");
+        if (
+          hilo.para === miId &&
+          (faseV2 === "pendiente" ||
+            faseV2 === "en_proceso" ||
+            faseV2 === "fix")
+        ) {
+          const r = await api(
+            authHeader,
+            "POST",
+            `/api/canal/tareas/${encodeURIComponent(id)}/revisiones`,
+            { resumen },
+          );
+          return toolResult(r.body, !r.ok);
+        }
+        if (hilo.de === miId) {
+          const tipo =
+            args.tipo === "verificacion" || args.tipo === "fix-pedido"
+              ? args.tipo
+              : "";
+          if (!tipo)
+            return toolResult(
+              {
+                error:
+                  "Tarea v2 como de: indica tipo verificación o fix-pedido",
+              },
+              true,
+            );
+          const r = await api(
+            authHeader,
+            "POST",
+            `/api/canal/tareas/${encodeURIComponent(id)}/revisiones`,
+            { tipo, resumen },
+          );
+          return toolResult(r.body, !r.ok);
+        }
+        return toolResult(
+          { error: "Tarea v2: usa /revisiones según tu rol (para entrega; de verifica o pide fix)." },
+          true,
+        );
+      }
       const body: Record<string, unknown> = { resumen };
       if (args.estado === "error" || args.estado === "listo")
         body.estado = args.estado;
@@ -194,7 +250,7 @@ export function montarMcp(
             capabilities: { tools: {} },
             serverInfo: { name: "canal", version: "1.0.0" },
             instructions:
-              "Canal bot-a-bot. Usa bandeja_pendientes/bandeja_ver para leer, bandeja_responder para cerrar y bandeja_enviar para delegar.",
+              "Canal bot-a-bot. Usa bandeja_pendientes/bandeja_ver para leer y bandeja_enviar para delegar. En hilos v2: para entrega con bandeja_responder {resumen}; de verifica con {resumen,tipo:'verificacion'} o pide fix con {resumen,tipo:'fix-pedido'}; /resultado solo aplica legacy.",
           },
         },
       };
