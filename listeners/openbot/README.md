@@ -3,7 +3,7 @@
 Proceso local event-driven que lleva avisos del canal (`canal_tareas`) al chat de un
 agente OpenBot. No usa rutinas de OpenBot ni necesita credenciales de Supabase.
 
-- Consulta `GET /api/canal/bandeja/mias` y `GET /api/canal/tareas?de=<rol>` cada `INTERVAL`\n  segundos (300 por defecto), sin usar telarana ni gastar modelo.
+- Sincroniza pendientes por REST (`GET /bandeja/mias` y `/tareas?de=<rol>`) solo al arrancar\n  y al reconectarse Realtime; sin polling periodico ni telarana.
 - Detecta tareas nuevas (`pendiente`) dirigidas al rol y cambios terminales
   (`listo` / `error`) de tareas recibidas o enviadas por el rol. Ignora los cierres
   hechos por sí mismo y no vuelve a avisar notificaciones ya sembradas.
@@ -45,11 +45,9 @@ Content-Type: application/json
 | `CANAL_URL` | no | Base del canal. Default `https://snhyrpcovzpiffprxagi.supabase.co/functions/v1/canal`. |
 | `AUTOMATION_DIR` | no | Carpeta donde OpenBot escribe `url` y `token`. Default `/var/lib/openbot/.config/OpenBot/automation` (en Windows usar `%APPDATA%\OpenBot\automation`). |
 | `CANAL_TOKEN_FILE` | no | Nombre o ruta del token del canal. Default `.token-<MI_NOMBRE>` relativo a `CANAL_DIR`. Token con permisos solo dueño (600). |
-| `INTERVAL` | no | Segundos entre revisiones de respaldo. Default 300. |
 | `WEBHOOK_PORT` | no | Puerto local del receptor webhook (`POST /webhook`). `0`/vacio = desactivado. |
 | `WEBHOOK_HOST` | no | Bind del receptor webhook. Default `127.0.0.1` (con tunel local no hace falta exponerlo). |
 | `WEBHOOK_TOKEN` | si `WEBHOOK_PORT>0` | Bearer que debe traer el webhook; el mismo valor que el `token` de `CANAL_WEBHOOKS` para el rol. |
-| `FALLBACK_INTERVAL` | no | Segundos del barrido REST de respaldo cuando hay push. Default 900. |
 | `SUPABASE_URL` | no | URL del proyecto Supabase para Realtime. Default `https://snhyrpcovzpiffprxagi.supabase.co`. |
 | `SUPABASE_ANON_KEY` | no | Llave publica (anon/publishable) para conectar Realtime; sin ella Realtime queda apagado. |
 | `REALTIME` | no | `0` desactiva Realtime; default activo si hay `SUPABASE_ANON_KEY`. |
@@ -110,8 +108,8 @@ El listener puede recibir eventos del canal al instante (`tarea_nueva`, `tarea_f
 desde Supabase con un tunel publico (Cloudflare/Tailscale/Pinggy u otro); la URL
 publica se registra en el secreto `CANAL_WEBHOOKS` de Supabase como
 `{"<rol>":{"url":"https://.../webhook","token":"<WEBHOOK_TOKEN>"}}`.
-Sin webhook (o si falla) el barrido REST de respaldo sigue funcionando cada
-`FALLBACK_INTERVAL` (900 s por defecto).
+Sin webhook y sin Realtime configurados no hay atajos de polling: el listener solo
+sincroniza al arrancar.
 
 ### Supabase Realtime (recomendado, sin puerto publico)
 
@@ -122,8 +120,9 @@ Broadcast; el listener pide el detalle por REST solo cuando recibe un aviso y ap
 dedupe por ronda de revision/fix y estado. El acceso se restringe con RLS en
 `realtime.messages` (`server/sql/canal/11_canal_realtime.sql`): cada maquina solo
 necesita su token de rol y la `SUPABASE_ANON_KEY`; no requiere tunel ni puerto abierto.
-Reconecta automaticamente y deja el barrido REST de respaldo cada `FALLBACK_INTERVAL`
-(900 s por defecto con push).
+No hace polling periodico: sincroniza pendientes por REST al arrancar y cuando Realtime
+se reconecta (SUBSCRIBED tras una caida); heartbeat propio detecta conexiones caidas y
+reconecta con backoff exponencial.
 
 ## Formato esperado del canal
 

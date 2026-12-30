@@ -63,12 +63,6 @@ class Config:
         self.mi_nombre = val("MI_NOMBRE", "openbot-vm")
         self.agent_id = val("AGENT_ID", "")
         try:
-            self.interval = int(val("INTERVAL", "300"))
-        except ValueError:
-            self.interval = 300
-        if self.interval <= 0:
-            self.interval = 300
-        try:
             self.webhook_port = int(val("WEBHOOK_PORT", "0"))
         except ValueError:
             self.webhook_port = 0
@@ -84,14 +78,6 @@ class Config:
         self.realtime_enabled = (
             bool(self.realtime_anon_key) and val("REALTIME", "1") != "0"
         )
-        push_on = self.webhook_port > 0 or self.realtime_enabled
-        fallback_default = "900" if push_on else str(self.interval)
-        try:
-            self.fallback_interval = int(val("FALLBACK_INTERVAL", fallback_default))
-        except ValueError:
-            self.fallback_interval = 900 if push_on else self.interval
-        if self.fallback_interval <= 0:
-            self.fallback_interval = self.interval
         token_name = val("CANAL_TOKEN_FILE", f".token-{self.mi_nombre}")
         self.token_path = (
             token_name
@@ -636,7 +622,7 @@ class SimpleWebSocket:
             pass
 
 
-def realtime_loop(cfg, wake):
+def realtime_loop(cfg, wake, sync_on_first=False):
     token = read_canal_token(cfg)
     if not token:
         log(cfg, "realtime sin token de canal")
@@ -651,6 +637,7 @@ def realtime_loop(cfg, wake):
         + "&vsn=1.0.0"
     )
     backoff = 1
+    primer_subscribe = True
     while True:
         ws = None
         try:
@@ -671,6 +658,10 @@ def realtime_loop(cfg, wake):
             ws.send_text(json.dumps(join))
             log(cfg, "realtime conectando")
             last_hb = time.monotonic()
+            hb_ref = None
+            hb_sent = 0.0
+            hb_seq = 0
+            suscrito = False
             while True:
                 ready, _, _ = select.select([ws.sock], [], [], 1.0)
                 if ready:
@@ -684,14 +675,29 @@ def realtime_loop(cfg, wake):
                         except ValueError:
                             m = None
                         if isinstance(m, dict):
-                            if m.get("event") == "phx_reply":
+                            ev_name = m.get("event")
+                            if ev_name in ("phx_error", "phx_close"):
+                                raise OSError("phx_error/close")
+                            if ev_name == "phx_reply":
+                                ref = str(m.get("ref") or "")
                                 status = (m.get("payload") or {}).get("status")
-                                if status == "ok":
-                                    backoff = 1
-                                    log(cfg, "realtime privado ok")
-                                elif status == "error":
-                                    raise OSError("join rechazado")
-                            elif m.get("event") == "broadcast" and m.get("topic") == channel:
+                                if ref == "join-1":
+                                    if status == "ok":
+                                        suscrito = True
+                                        backoff = 1
+                                        log(cfg, "realtime privado ok")
+                                        if not primer_subscribe or sync_on_first:
+                                            log(cfg, "realtime reconectado; sincronizando pendientes")
+                                            try:
+                                                run_cycle(cfg, dry_run=False)
+                                            except Exception as err:
+                                                log(cfg, f"sync por reconnect fallo: {type(err).__name__}: {str(err)[:80]}")
+                                        primer_subscribe = False
+                                    elif status == "error":
+                                        raise OSError("join rechazado")
+                                elif ref.startswith("hb-"):
+                                    hb_ref = None
+                            elif ev_name == "broadcast" and m.get("topic") == channel:
                                 payload = m.get("payload") or {}
                                 if payload.get("type") == "broadcast" and payload.get("event") == "aviso":
                                     data = payload.get("payload")
@@ -713,9 +719,19 @@ def realtime_loop(cfg, wake):
                                     if ev:
                                         wake.set()
                 now = time.monotonic()
-                if now - last_hb >= 25:
-                    ws.send_text(json.dumps({"topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": "hb"}))
+                if suscrito and hb_ref is not None and now - hb_sent >= 10:
+                    raise OSError("heartbeat sin respuesta")
+                if suscrito and hb_ref is None and now - last_hb >= 20:
+                    hb_seq += 1
+                    hb_ref = f"hb-{hb_seq}"
+                    hb_sent = now
                     last_hb = now
+                    ws.send_text(json.dumps({
+                        "topic": "phoenix",
+                        "event": "heartbeat",
+                        "payload": {},
+                        "ref": hb_ref,
+                    }))
         except Exception as err:
             msg = str(err).replace("\n", " ")[:120]
             log(cfg, f"realtime reconectando en {backoff}s: {type(err).__name__} {msg}")
@@ -1118,11 +1134,11 @@ def main(argv=None):
         return 1
     httpd = None
     wake = threading.Event()
-    state_lock = threading.Lock()
     try:
-        # Sembrado/sincronizacion inicial antes de aceptar webhooks.
+        initial_ok = False
         try:
             run_cycle(cfg, dry_run=False)
+            initial_ok = True
         except Exception as err:
             log(cfg, f"error inesperado: {type(err).__name__}: {err}")
         if args.once:
@@ -1130,42 +1146,28 @@ def main(argv=None):
         if cfg.realtime_enabled:
             threading.Thread(
                 target=realtime_loop,
-                args=(cfg, wake),
+                args=(cfg, wake, not initial_ok),
                 name="canal-realtime",
                 daemon=True,
             ).start()
             log(cfg, "realtime hilo iniciado")
-        if cfg.webhook_port > 0 or cfg.realtime_enabled:
-            if cfg.webhook_port > 0:
-                try:
-                    httpd = start_webhook_server(cfg, wake, STATE_LOCK)
-                except OSError as err:
-                    log(cfg, f"webhook no pudo abrir {cfg.webhook_host}:{cfg.webhook_port}: {err}")
-            last_poll = time.monotonic()
+        if cfg.webhook_port > 0:
+            try:
+                httpd = start_webhook_server(cfg, wake, STATE_LOCK)
+            except OSError as err:
+                log(cfg, f"webhook no pudo abrir {cfg.webhook_host}:{cfg.webhook_port}: {err}")
+        if cfg.realtime_enabled or cfg.webhook_port > 0:
             while True:
-                now = time.monotonic()
-                remaining = cfg.fallback_interval - (now - last_poll)
-                if remaining <= 0:
-                    try:
-                        run_cycle(cfg, dry_run=False)
-                    except Exception as err:
-                        log(cfg, f"error inesperado: {type(err).__name__}: {err}")
-                    last_poll = time.monotonic()
-                    continue
-                woke = wake.wait(timeout=remaining)
+                wake.wait()
                 wake.clear()
-                if woke:
-                    try:
-                        deliver_pending(cfg)
-                    except Exception as err:
-                        log(cfg, f"error entregando webhook: {type(err).__name__}: {err}")
-        else:
-            while True:
                 try:
-                    run_cycle(cfg, dry_run=False)
+                    deliver_pending(cfg)
                 except Exception as err:
-                    log(cfg, f"error inesperado: {type(err).__name__}: {err}")
-                time.sleep(cfg.interval)
+                    log(cfg, f"error entregando push: {type(err).__name__}: {err}")
+        else:
+            log(cfg, "sin Realtime ni webhook; sin polling periodico")
+            while True:
+                time.sleep(3600)
     except KeyboardInterrupt:
         pass
     finally:

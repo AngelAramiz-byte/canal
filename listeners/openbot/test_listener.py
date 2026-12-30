@@ -188,15 +188,14 @@ class WebhookTest(unittest.TestCase):
             }
         )
 
-    def test_config_webhook_y_fallback(self):
-        self.assertEqual(self.cfg.interval, 300)
+    def test_config_webhook_sin_polling_periodico(self):
         self.assertEqual(self.cfg.webhook_port, 8794)
-        self.assertEqual(self.cfg.fallback_interval, 900)
+        self.assertFalse(hasattr(self.cfg, "fallback_interval"))
+        self.assertFalse(hasattr(self.cfg, "interval"))
         sin = listener.Config(
             {"CANAL_DIR": self.tmp.name, "MI_NOMBRE": "x", "AGENT_ID": "a"}
         )
         self.assertEqual(sin.webhook_port, 0)
-        self.assertEqual(sin.fallback_interval, 300)
 
     def test_eventos_push_nueva_revision_resultado_y_dedupe(self):
         state = {"seen": {}, "queue": []}
@@ -363,8 +362,8 @@ class RealtimeTest(unittest.TestCase):
             }
         )
         self.assertTrue(cfg.realtime_enabled)
-        self.assertEqual(cfg.fallback_interval, 900)
-        self.assertEqual(self.cfg.fallback_interval, 300)
+        self.assertFalse(hasattr(cfg, "fallback_interval"))
+        self.assertFalse(self.cfg.realtime_enabled)
 
     def test_aviso_realtime_nueva_y_no_repite_viejas(self):
         state = {"seen": {}, "queue": [], "rondas": {}, "my_id": "uuid-vm"}
