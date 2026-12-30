@@ -150,7 +150,7 @@ def canal_get(cfg, token, path):
 
 
 def fetch_sources(cfg, token):
-    mias_data = canal_get(cfg, token, "/api/canal/bandeja/mias")
+    mias_data = canal_get(cfg, token, "/api/canal/bandeja/mias?limit=50")
     de_q = urllib.parse.quote(cfg.mi_nombre, safe="")
     list_data = canal_get(
         cfg, token, f"/api/canal/tareas?de={de_q}&limit=200"

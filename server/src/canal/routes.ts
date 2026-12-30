@@ -210,6 +210,35 @@ export function createCanalRoutes(options: {
     } catch {}
   };
 
+  const logFalla = (etapa: string, rol: string, err: unknown) => {
+    const e = err as { code?: unknown; message?: unknown } | null;
+    console.error(
+      JSON.stringify({
+        canal: "error_consulta",
+        etapa,
+        rol,
+        code: e?.code ? String(e.code) : null,
+        mensaje: String(e?.message ?? err ?? "").slice(0, 240),
+      }),
+    );
+    void store.descartarConexion?.().catch(() => {});
+  };
+  routes.onError((err, context) => {
+    const e = err as { code?: unknown; message?: unknown } | null;
+    console.error(
+      JSON.stringify({
+        canal: "error_no_controlado",
+        etapa: "request",
+        metodo: context.req.method,
+        ruta: context.req.path,
+        code: e?.code ? String(e.code) : null,
+        mensaje: String(e?.message ?? err ?? "").slice(0, 240),
+      }),
+    );
+    void store.descartarConexion?.().catch(() => {});
+    return context.json({ error: "Error interno del canal." }, 500);
+  });
+
   const buscarAgente = async (valor: string) =>
     (await store.porId(valor).catch(() => null)) ??
     (await store.porNombre(valor.toLowerCase()).catch(() => null));
@@ -871,16 +900,37 @@ export function createCanalRoutes(options: {
     const historial =
       context.req.query("historial") === "1" ||
       context.req.query("historial") === "true";
-    const tareas = await store
-      .mias(r.agente.id, r.agente.nombre, historial)
-      .catch(() => []);
+    const limitRaw = context.req.query("limit")?.trim();
+    if (limitRaw && (!/^\d+$/.test(limitRaw) || Number(limitRaw) < 1))
+      return context.json({ error: "limit debe ser entero 1-50." }, 400);
+    const limit = limitRaw ? Math.min(50, Number(limitRaw)) : 20;
+    const ua = (context.req.header("user-agent") ?? "").slice(0, 100);
+    console.info(
+      JSON.stringify({
+        canal: "mias_lectura",
+        rol: r.agente.nombre,
+        ua,
+        historial,
+        limit,
+      }),
+    );
+    let tareas: Awaited<ReturnType<CanalStore["mias"]>>;
+    let agentes: Awaited<ReturnType<CanalStore["listarAgentes"]>>;
+    try {
+      tareas = await store.mias(r.agente.id, r.agente.nombre, historial);
+      agentes = await store.listarAgentes();
+    } catch (err) {
+      logFalla("mias", r.agente.nombre, err);
+      return context.json(
+        { error: "Error consultando la bandeja; reintenta." },
+        503,
+      );
+    }
     const nombres = new Map<string, string>();
-    for (const a of await store.listarAgentes().catch(() => []))
-      nombres.set(a.id, a.nombre);
+    for (const a of agentes) nombres.set(a.id, a.nombre);
+    const recorte = tareas.slice(0, limit);
     return context.json({
-      // tarea SIEMPRE (aunque esté cerrada): quien solo lee `tarea` nunca ve vacío;
-      // resumen/por/terminada solo en cerrados. Aditivo, sin romper clientes.
-      tareas: tareas.map((t) => {
+      tareas: recorte.map((t) => {
         const fase = esFaseV2(t.fase) ? t.fase : t.estado;
         const cerrada =
           t.estado === "listo" ||
@@ -895,7 +945,7 @@ export function createCanalRoutes(options: {
           estado: t.estado,
           fase,
           creada: t.creada,
-          tarea: (t.tarea ?? "").slice(0, 2000),
+          tarea: (t.tarea ?? "").slice(0, 600),
           ...(t.asunto ? { asunto: t.asunto } : {}),
           ...(t.prioridad ? { prioridad: t.prioridad } : {}),
           ...(t.vence !== undefined ? { vence: t.vence } : {}),
@@ -905,13 +955,16 @@ export function createCanalRoutes(options: {
           ...(t.firma ? { firma: t.firma } : {}),
           ...(cerrada
             ? {
-                resumen: t.resumen ?? "",
+                resumen: (t.resumen ?? "").slice(0, 1000),
                 por: t.por ?? null,
                 terminada: t.terminada ?? null,
               }
             : {}),
         };
       }),
+      total: tareas.length,
+      limit,
+      hay_mas: tareas.length > limit,
     });
   });
 
@@ -922,7 +975,16 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    let hall: Awaited<ReturnType<CanalStore["leerTarea"]>>;
+    try {
+      hall = await store.leerTarea(id);
+    } catch (err) {
+      logFalla("leerTarea", r.agente.nombre, err);
+      return context.json(
+        { error: "Error consultando la tarea; reintenta." },
+        503,
+      );
+    }
     const esParte =
       !!hall &&
       (hall.doc.de === r.agente.id ||
@@ -931,11 +993,18 @@ export function createCanalRoutes(options: {
     if (!hall || !esParte)
       return context.json({ error: "No existe esa delegación." }, 404);
     if (context.req.query("formato") === "bloques") {
-      const revisiones = await store.revisiones(id).catch(() => []);
+      let revisiones: Awaited<ReturnType<CanalStore["revisiones"]>>;
+      try {
+        revisiones = await store.revisiones(id);
+      } catch (err) {
+        logFalla("revisiones", r.agente.nombre, err);
+        return context.json(
+          { error: "Error consultando revisiones; reintenta." },
+          503,
+        );
+      }
       return context.json(armarBloques(hall.doc, revisiones));
     }
-    // Siempre el documento completo: el resumen {id,estado} era para polling
-    // ciego y fue lo que mostraba hilos "vacíos" al abrir pendientes.
     return context.json({ ...hall.doc, fase: hall.fase });
   });
 
@@ -947,7 +1016,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const doc = hall.doc;
     const esDe = doc.de === yo.id || doc.de === yo.nombre;
@@ -1251,7 +1320,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const yo = r.agente;
     const esPara = hall.doc.para === yo.id || hall.doc.para === yo.nombre;
@@ -1284,7 +1353,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const yo = r.agente;
     const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
@@ -1354,7 +1423,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const yo = r.agente;
     const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
@@ -1435,7 +1504,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const yo = r.agente;
     const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
@@ -1521,7 +1590,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const yo = r.agente;
     const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
@@ -1629,7 +1698,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !ID_TAREA_RE.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const yo = r.agente;
     const esDe = hall.doc.de === yo.id || hall.doc.de === yo.nombre;
@@ -1785,7 +1854,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !/^c-[a-z0-9-]+$/.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     if (hall.doc.para !== r.agente.id && hall.doc.para !== r.agente.nombre)
       return context.json({ error: "No existe esa delegación." }, 403);
@@ -1929,7 +1998,7 @@ export function createCanalRoutes(options: {
     const id = context.req.param("id");
     if (!ID_RE.test(id) && !/^c-[a-z0-9-]+$/.test(id))
       return context.json({ error: "id inválido." }, 400);
-    const hall = await store.leerTarea(id).catch(() => null);
+    const hall = await store.leerTarea(id);
     if (!hall) return context.json({ error: "No existe esa delegación." }, 404);
     const mio =
       hall.doc.de === r.agente.id ||

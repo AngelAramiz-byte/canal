@@ -166,7 +166,11 @@ export interface CanalStore {
     aristas: AristaTelarana[];
     pendientes?: AristaTelarana[];
   }>;
+  descartarConexion?(): Promise<void>;
 }
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Motor Supabase Postgres (Render). ConexiÃƒÆ’Ã‚Â³n perezosa: no toca la BD al arrancar. */
 function parseJsonCampo(v: unknown): unknown {
@@ -211,25 +215,50 @@ export class SupaStore implements CanalStore {
   private con() {
     if (!this.db) {
       // Edge/serverless: 1 conexión por isolate por defecto (evita agotar el pooler).
-      const rawMax = Number(entornoCanal().CANAL_DB_MAX ?? "1");
+      const env = entornoCanal();
+      const rawMax = Number(env.CANAL_DB_MAX ?? "1");
       const max = Number.isFinite(rawMax)
         ? Math.max(1, Math.min(5, Math.floor(rawMax)))
         : 1;
+      const rawTimeout = Number(env.CANAL_DB_QUERY_TIMEOUT_MS ?? "7000");
+      const statementTimeout = Number.isFinite(rawTimeout)
+        ? Math.max(3000, Math.min(10000, Math.floor(rawTimeout)))
+        : 7000;
       this.db = postgres(this.url, {
         max,
-        idle_timeout: 20,
-        connect_timeout: 10,
+        idle_timeout: 15,
+        max_lifetime: 600,
+        connect_timeout: 5,
         prepare: false,
+        connection: {
+          statement_timeout: statementTimeout,
+          lock_timeout: 2000,
+        },
       });
     }
     return this.db;
+  }
+  async descartarConexion() {
+    const db = this.db;
+    this.db = null;
+    if (!db) return;
+    try {
+      await Promise.race([
+        db.end({ timeout: 1 }).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+      ]);
+    } catch {}
+  }
+  async porId(id: string) {
+    if (!UUID_RE.test(id)) return null;
+    return this.porIdUuid(id);
   }
   async registrar(a: Agente) {
     const sql = this.con();
     await sql`insert into canal_agentes (id, nombre, descripcion, clave_publica, token_hash, creada)
       values (${a.id}, ${a.nombre}, ${a.descripcion ?? null}, ${a.clavePublica ?? null}, ${a.tokenHash}, ${a.creada})`;
   }
-  async porId(id: string) {
+  async porIdUuid(id: string) {
     const sql = this.con();
     const rows =
       await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada

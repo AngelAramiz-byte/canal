@@ -607,7 +607,7 @@ setInterval(() => {
 // Barrido de recuperacion: solo al arrancar y al reconectar (sin polling).
 async function barrer() {
   try {
-    const r = await api("/api/canal/bandeja/mias");
+    const r = await api("/api/canal/bandeja/mias?limit=50");
     if (!r.ok) {
       log(`barrido error HTTP ${r.status}`);
     } else {
