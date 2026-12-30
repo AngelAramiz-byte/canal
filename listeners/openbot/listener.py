@@ -422,13 +422,19 @@ def webhook_payload_to_event(cfg, token, state, payload):
         extract = detail.get("asunto") or detail.get("tarea") or payload.get("asunto") or ""
         para = cfg.mi_nombre
     elif evento == "tarea_terminada":
-        if de != cfg.mi_nombre:
+        if de == cfg.mi_nombre:
+            if estado_in not in ("listo", "error"):
+                return None
+            estado, ev = estado_in, estado_in
+            detail = fetch_detail(cfg, token, tid) or {}
+            extract = detail.get("resumen") or ""
+        elif para == cfg.mi_nombre and estado_in in ("verificada", "terminada"):
+            estado = "terminada" if estado_in == "terminada" else "verificada"
+            ev = estado
+            detail = fetch_detail(cfg, token, tid) or {}
+            extract = detail.get("resumen") or detail.get("asunto") or ""
+        else:
             return None
-        if estado_in not in ("listo", "error"):
-            return None
-        estado, ev = estado_in, estado_in
-        detail = fetch_detail(cfg, token, tid) or {}
-        extract = detail.get("resumen") or ""
     else:
         return None
     prev = state["seen"].get(tid)
@@ -440,6 +446,14 @@ def webhook_payload_to_event(cfg, token, state, payload):
         rondas = state.setdefault("rondas", {})
         if rondas.get(f"{tid}:{estado}") == ronda:
             return None
+    elif estado in ("verificada", "terminada"):
+        ronda = detail.get("ronda") or payload.get("ronda") or 0
+        rondas = state.setdefault("rondas", {})
+        if (
+            rondas.get(f"{tid}:verificada") == ronda
+            or rondas.get(f"{tid}:terminada") == ronda
+        ):
+            return None
     elif prev == estado:
         return None
     ev_obj = make_event(tid, ev, estado, de, para, extract)
@@ -447,6 +461,10 @@ def webhook_payload_to_event(cfg, token, state, payload):
         return None
     if estado in ("fix", "revision"):
         state.setdefault("rondas", {})[f"{tid}:{estado}"] = ronda
+    elif estado in ("verificada", "terminada"):
+        rondas = state.setdefault("rondas", {})
+        rondas[f"{tid}:verificada"] = ronda
+        rondas[f"{tid}:terminada"] = ronda
     touch_seen(state["seen"], tid, estado)
     state["queue"].append(ev_obj)
     return ev_obj
@@ -487,6 +505,7 @@ def realtime_aviso_to_event(cfg, token, state, aviso):
     detail = fetch_detail(cfg, token, tid)
     if not isinstance(detail, dict):
         return None
+    aviso_estado = aviso.get("estado") or aviso.get("fase") or ""
     fase = detail.get("fase") or detail.get("estado") or ""
     estado_doc = detail.get("estado") or ""
     ronda = detail.get("ronda") or 0
@@ -504,6 +523,31 @@ def realtime_aviso_to_event(cfg, token, state, aviso):
             if state.setdefault("rondas", {}).get(f"{tid}:fix") == ronda:
                 return None
             extract = detail.get("asunto") or detail.get("tarea") or ""
+        elif (
+            fase in ("verificada", "terminada")
+            or aviso_estado in ("verificada", "terminada")
+            or (
+                fase == "papelera"
+                and estado_doc == "listo"
+                and bool(detail.get("verificado_por"))
+            )
+        ):
+            if fase in ("terminada", "papelera") or aviso_estado == "terminada":
+                estado, ev = "terminada", "terminada"
+            else:
+                estado, ev = "verificada", "verificada"
+            rondas = state.setdefault("rondas", {})
+            if (
+                rondas.get(f"{tid}:verificada") == ronda
+                or rondas.get(f"{tid}:terminada") == ronda
+            ):
+                return None
+            extract = (
+                detail.get("resumen")
+                or detail.get("asunto")
+                or detail.get("tarea")
+                or ""
+            )
         else:
             return None
     else:
@@ -535,6 +579,10 @@ def realtime_aviso_to_event(cfg, token, state, aviso):
         return None
     if estado in ("fix", "revision"):
         state.setdefault("rondas", {})[f"{tid}:{estado}"] = ronda
+    elif estado in ("verificada", "terminada"):
+        rondas = state.setdefault("rondas", {})
+        rondas[f"{tid}:verificada"] = ronda
+        rondas[f"{tid}:terminada"] = ronda
     touch_seen(state["seen"], tid, estado)
     state["queue"].append(ev_obj)
     return ev_obj
@@ -766,7 +814,7 @@ def realtime_loop(cfg, wake, sync_on_first=False, sync_wake=None):
                                                 ev = realtime_aviso_to_event(cfg, tok, state, data)
                                                 if ev:
                                                     save_state(cfg, state)
-                                                    log(cfg, f"realtime {push_event} id={data.get('id')} estado={data.get('estado')}")
+                                                    log(cfg, f"realtime {push_event} id={data.get('id')} estado={ev.get('estado') or data.get('estado')}")
                                     if ev:
                                         wake.set()
                 now = time.monotonic()
