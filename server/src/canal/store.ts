@@ -1,6 +1,11 @@
 import postgres from "postgres";
 import { entornoCanal } from "./env.ts";
 import { filtrarTareas } from "./filtro-tareas.ts";
+import {
+  errorTimeoutConsulta,
+  esErrorDuplicado,
+  esErrorTransitorio,
+} from "./errores.ts";
 import type { FirmaVerificada } from "./extensiones.ts";
 import {
   esFaseV2,
@@ -135,6 +140,10 @@ export interface CanalStore {
   guardarTarea(doc: DocTarea): Promise<boolean>;
   restaurarTarea(doc: DocTarea): Promise<boolean>;
   revisiones(tareaId: string): Promise<Revision[]>;
+  revisionPorIdempotencia(
+    por: string,
+    clave: string,
+  ): Promise<{ tareaId: string; rev: Revision } | null>;
   agregarRevision(tareaId: string, rev: Revision): Promise<boolean>;
   listarTareas(
     agente: { id: string; nombre: string },
@@ -209,21 +218,28 @@ export function filaDoc(r: Record<string, unknown>): DocTarea {
   return doc as unknown as DocTarea;
 }
 
+type Sql = ReturnType<typeof postgres>;
+
 export class SupaStore implements CanalStore {
-  private db: ReturnType<typeof postgres> | null = null;
+  private db: Sql | null = null;
+  private queryTimeoutMs = 7500;
+  private statementTimeoutMs = 7000;
   constructor(private url: string) {}
   private con() {
     if (!this.db) {
-      // Edge/serverless: 1 conexión por isolate por defecto (evita agotar el pooler).
+      // Pool pequeno sobre transaction pooler (6543): una consulta lenta no
+      // bloquea las demas del mismo worker.
       const env = entornoCanal();
-      const rawMax = Number(env.CANAL_DB_MAX ?? "1");
+      const rawMax = Number(env.CANAL_DB_MAX ?? "3");
       const max = Number.isFinite(rawMax)
-        ? Math.max(1, Math.min(5, Math.floor(rawMax)))
-        : 1;
+        ? Math.max(2, Math.min(4, Math.floor(rawMax)))
+        : 3;
       const rawTimeout = Number(env.CANAL_DB_QUERY_TIMEOUT_MS ?? "7000");
       const statementTimeout = Number.isFinite(rawTimeout)
-        ? Math.max(3000, Math.min(10000, Math.floor(rawTimeout)))
+        ? Math.max(5000, Math.min(8000, Math.floor(rawTimeout)))
         : 7000;
+      this.statementTimeoutMs = statementTimeout;
+      this.queryTimeoutMs = statementTimeout + 500;
       this.db = postgres(this.url, {
         max,
         idle_timeout: 15,
@@ -232,7 +248,7 @@ export class SupaStore implements CanalStore {
         prepare: false,
         connection: {
           statement_timeout: statementTimeout,
-          lock_timeout: 2000,
+          lock_timeout: 3000,
         },
       });
     }
@@ -249,53 +265,104 @@ export class SupaStore implements CanalStore {
       ]);
     } catch {}
   }
+  protected async conTiempo<T>(fn: (sql: Sql) => Promise<T>): Promise<T> {
+    const sql = this.con();
+    const ms = this.queryTimeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(errorTimeoutConsulta(ms)), ms);
+    });
+    try {
+      // El pooler de Supabase ignora el statement_timeout del rol/startup:
+      // SET LOCAL dentro de la transaccion garantiza el limite por consulta.
+      const trabajo = sql.begin(async (tx) => {
+        await tx.unsafe(
+          `set local statement_timeout = '${this.statementTimeoutMs}ms'`,
+        );
+        await tx.unsafe("set local lock_timeout = '3000ms'");
+        return await fn(tx as unknown as Sql);
+      }) as Promise<T>;
+      return await Promise.race([trabajo, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  protected async lectura<T>(
+    fn: (sql: Sql) => Promise<T>,
+    etapa: string,
+  ): Promise<T> {
+    try {
+      return await this.conTiempo(fn);
+    } catch (err) {
+      if (!esErrorTransitorio(err)) throw err;
+      const e = err as { code?: unknown; message?: unknown };
+      console.error(
+        JSON.stringify({
+          canal: "reintento_lectura",
+          etapa,
+          code: e?.code ? String(e.code) : null,
+          mensaje: String(e?.message ?? err ?? "").slice(0, 200),
+        }),
+      );
+      await this.descartarConexion();
+      return await this.conTiempo(fn);
+    }
+  }
   async porId(id: string) {
     if (!UUID_RE.test(id)) return null;
     return this.porIdUuid(id);
   }
   async registrar(a: Agente) {
-    const sql = this.con();
-    await sql`insert into canal_agentes (id, nombre, descripcion, clave_publica, token_hash, creada)
-      values (${a.id}, ${a.nombre}, ${a.descripcion ?? null}, ${a.clavePublica ?? null}, ${a.tokenHash}, ${a.creada})`;
+    await this.conTiempo(
+      (sql) =>
+        sql`insert into canal_agentes (id, nombre, descripcion, clave_publica, token_hash, creada)
+      values (${a.id}, ${a.nombre}, ${a.descripcion ?? null}, ${a.clavePublica ?? null}, ${a.tokenHash}, ${a.creada})`,
+    );
   }
   async porIdUuid(id: string) {
-    const sql = this.con();
-    const rows =
-      await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
+    return this.lectura(async (sql) => {
+      const rows =
+        await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
       from canal_agentes where id = ${id} limit 1`;
-    return (rows[0] as Agente | undefined) ?? null;
+      return (rows[0] as Agente | undefined) ?? null;
+    }, "porIdUuid");
   }
   async porNombre(nombre: string) {
-    const sql = this.con();
-    const rows =
-      await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
+    return this.lectura(async (sql) => {
+      const rows =
+        await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
       from canal_agentes where nombre = ${nombre} limit 1`;
-    return (rows[0] as Agente | undefined) ?? null;
+      return (rows[0] as Agente | undefined) ?? null;
+    }, "porNombre");
   }
   async porTokenHash(h: string) {
-    const sql = this.con();
-    const rows =
-      await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
+    return this.lectura(async (sql) => {
+      const rows =
+        await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
       from canal_agentes where token_hash = ${h} limit 1`;
-    return (rows[0] as Agente | undefined) ?? null;
+      return (rows[0] as Agente | undefined) ?? null;
+    }, "porTokenHash");
   }
   async rotarToken(id: string, tokenHash: string) {
-    const sql = this.con();
-    const rows =
-      await sql`update canal_agentes set token_hash = ${tokenHash} where id = ${id} returning id`;
+    const rows = await this.conTiempo(
+      (sql) =>
+        sql`update canal_agentes set token_hash = ${tokenHash} where id = ${id} returning id`,
+    );
     return rows.length > 0;
   }
   async listarAgentes() {
-    const sql = this.con();
-    const rows =
-      await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
+    return this.lectura(async (sql) => {
+      const rows =
+        await sql`select id, nombre, descripcion, clave_publica as "clavePublica", token_hash as "tokenHash", creada
       from canal_agentes order by creada asc limit 200`;
-    return rows as unknown as Agente[];
+      return rows as unknown as Agente[];
+    }, "listarAgentes");
   }
   async crearTarea(doc: DocTarea) {
-    const sql = this.con();
     try {
-      await sql`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, ext, firma, estado, creada,
+      await this.conTiempo(
+        (sql) =>
+          sql`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, ext, firma, estado, creada,
         asunto, relacionado_con, prioridad, vence, secreto, cc, fase, turno, turno_ext, ronda,
         verificado_por, verificada_en, archivada, archivada_en, idempotency_key, canal)
         values (${doc.id}, ${doc.de}, ${doc.para}, ${doc.tarea},
@@ -310,41 +377,44 @@ export class SupaStore implements CanalStore {
           ${doc.fase ?? null}, ${doc.turno ?? null}, ${doc.turno_ext ?? null}, ${doc.ronda ?? 0},
           ${doc.verificado_por ?? null}, ${doc.verificada_en ?? null},
           ${doc.archivada ?? false}, ${doc.archivada_en ?? null},
-          ${doc.idempotency_key ?? null}, ${doc.canal ?? "v1"})`;
+          ${doc.idempotency_key ?? null}, ${doc.canal ?? "v1"})`,
+      );
       return true;
     } catch (e) {
-      if (String((e as Error)?.message ?? e).includes("duplicate"))
-        return false;
+      if (esErrorDuplicado(e)) return false;
       throw e;
     }
   }
   async leerTarea(id: string) {
-    const sql = this.con();
-    const rows = await sql`select * from canal_tareas where id = ${id} limit 1`;
-    if (rows[0]) {
-      const doc = filaDoc(rows[0] as Record<string, unknown>);
-      return {
-        doc,
-        fase: (esFaseV2(doc.fase) ? doc.fase : doc.estado) as Fase,
-      };
-    }
-    const pr = await sql`select * from canal_papelera where id = ${id} limit 1`;
-    if (!pr[0]) return null;
-    const doc = filaDoc(pr[0] as Record<string, unknown>);
-    return { doc, fase: "papelera" as Fase };
+    return this.lectura(async (sql) => {
+      const rows = await sql`select * from canal_tareas where id = ${id} limit 1`;
+      if (rows[0]) {
+        const doc = filaDoc(rows[0] as Record<string, unknown>);
+        return {
+          doc,
+          fase: (esFaseV2(doc.fase) ? doc.fase : doc.estado) as Fase,
+        };
+      }
+      const pr = await sql`select * from canal_papelera where id = ${id} limit 1`;
+      if (!pr[0]) return null;
+      const doc = filaDoc(pr[0] as Record<string, unknown>);
+      return { doc, fase: "papelera" as Fase };
+    }, "leerTarea");
   }
   async porIdempotencia(de: string, clave: string) {
-    const sql = this.con();
-    const rows =
-      await sql`select id, estado from canal_tareas where de = ${de} and idempotency_key = ${clave} limit 1`;
-    if (rows[0]) return rows[0] as unknown as { id: string; estado: string };
-    const pr =
-      await sql`select id, estado from canal_papelera where de = ${de} and idempotency_key = ${clave} limit 1`;
-    return (pr[0] as unknown as { id: string; estado: string }) ?? null;
+    return this.lectura(async (sql) => {
+      const rows =
+        await sql`select id, estado from canal_tareas where de = ${de} and idempotency_key = ${clave} limit 1`;
+      if (rows[0]) return rows[0] as unknown as { id: string; estado: string };
+      const pr =
+        await sql`select id, estado from canal_papelera where de = ${de} and idempotency_key = ${clave} limit 1`;
+      return (pr[0] as unknown as { id: string; estado: string }) ?? null;
+    }, "porIdempotencia");
   }
   async guardarTarea(doc: DocTarea) {
-    const sql = this.con();
-    const rows = await sql`update canal_tareas set
+    const rows = await this.conTiempo(
+      (sql) =>
+        sql`update canal_tareas set
       tarea = ${doc.tarea}, dir = ${doc.dir ?? null}, sesion = ${doc.sesion ?? null},
       destino = ${doc.destino ?? null},
       adjuntos = ${doc.adjuntos?.length ? JSON.stringify(doc.adjuntos) : null}::jsonb,
@@ -363,13 +433,13 @@ export class SupaStore implements CanalStore {
       archivada = ${doc.archivada ?? false}, archivada_en = ${doc.archivada_en ?? null},
       idempotency_key = ${doc.idempotency_key ?? null},
       canal = ${doc.canal ?? "v1"}
-      where id = ${doc.id} returning id`;
+      where id = ${doc.id} returning id`,
+    );
     return rows.length > 0;
   }
   async restaurarTarea(doc: DocTarea) {
-    const sql = this.con();
     try {
-      await sql.begin(async (tx) => {
+      await this.conTiempo(async (tx) => {
         await tx`insert into canal_tareas (id, de, para, tarea, dir, sesion, destino, adjuntos, ext, firma, estado, creada,
           asunto, relacionado_con, prioridad, vence, secreto, cc, fase, turno, turno_ext, ronda,
           verificado_por, verificada_en, archivada, archivada_en, idempotency_key, canal)
@@ -390,154 +460,193 @@ export class SupaStore implements CanalStore {
       });
       return true;
     } catch (e) {
-      if (String((e as Error)?.message ?? e).includes("duplicate"))
-        return false;
+      if (esErrorDuplicado(e)) return false;
       throw e;
     }
   }
+  private filaRevision(r: Record<string, unknown>): Revision {
+    const rev: Revision = {
+      id: String(r.id),
+      ronda: Number(r.ronda),
+      tipo: r.tipo as Revision["tipo"],
+      por: String(r.por),
+      en: isoDe(r.en),
+      resumen: String(r.resumen ?? ""),
+    };
+    const adj = parseJsonCampo(r.adjuntos);
+    if (Array.isArray(adj) && adj.length)
+      rev.adjuntos = adj as Revision["adjuntos"];
+    const firma = parseJsonCampo(r.firma);
+    if (firma && typeof firma === "object")
+      rev.firma = firma as Revision["firma"];
+    if (r.idempotency_key)
+      rev.idempotency_key = String(r.idempotency_key);
+    return rev;
+  }
   async revisiones(tareaId: string) {
-    const sql = this.con();
-    const rows =
-      (await sql`select id, ronda, tipo, por, en, resumen, adjuntos, firma
+    return this.lectura(async (sql) => {
+      const rows =
+        (await sql`select id, ronda, tipo, por, en, resumen, adjuntos, firma, idempotency_key
       from canal_revisiones where tarea_id = ${tareaId}
       order by ronda asc, en asc, id asc`) as unknown as Record<
+          string,
+          unknown
+        >[];
+      return rows.map((r) => this.filaRevision(r));
+    }, "revisiones");
+  }
+  async revisionPorIdempotencia(por: string, clave: string) {
+    return this.lectura(async (sql) => {
+      const rows = (await sql`select id, tarea_id, ronda, tipo, por, en, resumen, adjuntos, firma, idempotency_key
+        from canal_revisiones where por = ${por} and idempotency_key = ${clave} limit 1`) as unknown as Record<
         string,
         unknown
       >[];
-    return rows.map((r) => {
-      const rev: Revision = {
-        id: String(r.id),
-        ronda: Number(r.ronda),
-        tipo: r.tipo as Revision["tipo"],
-        por: String(r.por),
-        en: isoDe(r.en),
-        resumen: String(r.resumen ?? ""),
+      if (!rows[0]) return null;
+      return {
+        tareaId: String(rows[0].tarea_id),
+        rev: this.filaRevision(rows[0]),
       };
-      const adj = parseJsonCampo(r.adjuntos);
-      if (Array.isArray(adj) && adj.length)
-        rev.adjuntos = adj as Revision["adjuntos"];
-      const firma = parseJsonCampo(r.firma);
-      if (firma && typeof firma === "object")
-        rev.firma = firma as Revision["firma"];
-      return rev;
-    });
+    }, "revisionPorIdempotencia");
   }
   async agregarRevision(tareaId: string, rev: Revision) {
-    const sql = this.con();
     try {
-      const rows = await sql`insert into canal_revisiones
-        (id, tarea_id, ronda, tipo, por, en, resumen, adjuntos, firma)
+      const rows = await this.conTiempo(
+        (sql) =>
+          sql`insert into canal_revisiones
+        (id, tarea_id, ronda, tipo, por, en, resumen, adjuntos, firma, idempotency_key)
         values (${rev.id}, ${tareaId}, ${rev.ronda}, ${rev.tipo}, ${rev.por}, ${rev.en},
           ${rev.resumen},
           ${rev.adjuntos?.length ? JSON.stringify(rev.adjuntos) : null}::jsonb,
-          ${rev.firma ? JSON.stringify(rev.firma) : null}::jsonb)
-        on conflict (id) do nothing returning id`;
+          ${rev.firma ? JSON.stringify(rev.firma) : null}::jsonb,
+          ${rev.idempotency_key ?? null})
+        on conflict (id) do nothing returning id`,
+      );
       return rows.length > 0;
     } catch (e) {
-      if (String((e as Error)?.message ?? e).includes("duplicate"))
-        return false;
+      if (esErrorDuplicado(e)) return false;
       throw e;
     }
   }
-  async mias(agenteId: string, nombre: string, historial = false) {
-    const sql = this.con();
-    // Solo columnas que usa /bandeja/mias (tarea truncada igual que la respuesta):
-    // evita transferir secreto/adjuntos y texto completo en cada polling.
-    const cols = sql`id, de, para, estado, fase, creada, left(tarea, 2000) as tarea,
+  async mias(agenteId: string, _nombre: string, historial = false) {
+    const cols = (sql: Sql) => sql`id, de, para, estado, fase, creada, left(tarea, 2000) as tarea,
       asunto, prioridad, vence, ronda, turno, turno_ext, ext, firma, resumen, por, terminada, archivada_en, canal`;
     if (!historial) {
-      const rows = (await sql`select ${cols} from canal_tareas
-        where ((para = ${agenteId} or para::text = ${nombre})
-          and coalesce(fase, estado) in ('pendiente', 'en_proceso', 'fix'))
-        or ((de = ${agenteId} or de::text = ${nombre}) and fase = 'revision')
-        order by creada desc limit 50`) as unknown as Record<string, unknown>[];
-      return rows.map((r) => {
-        const d = filaDoc(r);
-        return { ...d, estado: esFaseV2(d.fase) ? d.fase : d.estado };
-      });
+      return this.lectura(async (sql) => {
+        const colsSql = cols(sql);
+        const rows = (await sql`(select ${colsSql} from canal_tareas
+            where para = ${agenteId}
+              and coalesce(fase, estado) in ('pendiente', 'en_proceso', 'fix')
+            order by creada desc limit 50)
+          union all
+          (select ${colsSql} from canal_tareas
+            where de = ${agenteId} and fase = 'revision'
+            order by creada desc limit 50)
+          order by creada desc limit 50`) as unknown as Record<string, unknown>[];
+        return rows.map((r) => {
+          const d = filaDoc(r);
+          return { ...d, estado: esFaseV2(d.fase) ? d.fase : d.estado };
+        });
+      }, "mias");
     }
-    const activos = (await sql`select ${cols} from canal_tareas
-      where (de = ${agenteId} or de::text = ${nombre} or para = ${agenteId} or para::text = ${nombre})
-        and coalesce(fase, estado) in ('listo', 'error')
-      order by creada desc limit 50`) as unknown as Record<string, unknown>[];
-    const papel = (await sql`select ${cols} from canal_papelera
-      where (de = ${agenteId} or de::text = ${nombre} or para = ${agenteId} or para::text = ${nombre})
-        and (fase in ('terminada', 'verificada', 'error')
-          or (fase is null and estado in ('listo', 'error')))
-      order by coalesce(archivada_en, terminada, creada) desc limit 50`) as unknown as Record<
-      string,
-      unknown
-    >[];
-    return [...papel, ...activos]
-      .map((r) => filaDoc(r))
-      .sort((a, b) =>
-        String(b.terminada ?? b.archivada_en ?? b.creada ?? "").localeCompare(
-          String(a.terminada ?? a.archivada_en ?? a.creada ?? ""),
-        ),
-      )
-      .slice(0, 50);
+    return this.lectura(async (sql) => {
+      const colsSql = cols(sql);
+      const activos = (await sql`(select ${colsSql} from canal_tareas
+          where para = ${agenteId} and coalesce(fase, estado) in ('listo', 'error')
+          order by creada desc limit 50)
+        union all
+        (select ${colsSql} from canal_tareas
+          where de = ${agenteId} and coalesce(fase, estado) in ('listo', 'error')
+          order by creada desc limit 50)
+        order by creada desc limit 50`) as unknown as Record<string, unknown>[];
+      const papel = (await sql`select ${colsSql} from (
+          (select ${colsSql}, coalesce(archivada_en, terminada, creada) as _orden
+            from canal_papelera
+            where para = ${agenteId}
+              and (fase in ('terminada', 'verificada', 'error')
+                or (fase is null and estado in ('listo', 'error')))
+            order by _orden desc limit 50)
+          union all
+          (select ${colsSql}, coalesce(archivada_en, terminada, creada) as _orden
+            from canal_papelera
+            where de = ${agenteId}
+              and (fase in ('terminada', 'verificada', 'error')
+                or (fase is null and estado in ('listo', 'error')))
+            order by _orden desc limit 50)
+        ) papel
+        order by _orden desc limit 50`) as unknown as Record<string, unknown>[];
+      return [...papel, ...activos]
+        .map((r) => filaDoc(r))
+        .sort((a, b) =>
+          String(b.terminada ?? b.archivada_en ?? b.creada ?? "").localeCompare(
+            String(a.terminada ?? a.archivada_en ?? a.creada ?? ""),
+          ),
+        )
+        .slice(0, 50);
+    }, "mias_historial");
   }
   async listarTareas(
     agente: { id: string; nombre: string },
     filtros: FiltrosTareas,
   ) {
-    const sql = this.con();
-    const ccId = JSON.stringify([{ para: agente.id }]);
-    const ccNombre = JSON.stringify([{ para: agente.nombre }]);
-    const party = sql`(de = ${agente.id} or de::text = ${agente.nombre} or para = ${agente.id} or para::text = ${agente.nombre}
-      or cc @> ${ccId}::jsonb or cc @> ${ccNombre}::jsonb)`;
-    // Filtros empujados a SQL: no traer 500+500 filas completas para filtrar en memoria.
-    const filtro = sql`
-      and (${filtros.para ?? null}::text is null or para::text = ${filtros.para ?? null})
-      and (${filtros.de ?? null}::text is null or de::text = ${filtros.de ?? null})
-      and (${filtros.fase ?? null}::text is null or coalesce(fase, estado) = ${filtros.fase ?? null})
-      and (${filtros.asunto ?? null}::text is null
-        or strpos(lower(coalesce(asunto, '')), lower(${filtros.asunto ?? null})) > 0)
-      and (${filtros.q ?? null}::text is null
-        or strpos(lower(coalesce(asunto, '') || ' ' || coalesce(tarea, '') || ' ' || coalesce(resumen, '') || ' ' || id),
-          lower(${filtros.q ?? null})) > 0)
-      and (${filtros.desde ?? null}::text is null or creada >= ${filtros.desde ?? null}::timestamptz)
-      and (${filtros.hasta ?? null}::text is null or creada <= ${filtros.hasta ?? null}::timestamptz)
-      and (${filtros.prioridad ?? null}::text is null or coalesce(prioridad, 'normal') = ${filtros.prioridad ?? null})
-      and (${filtros.venceDesde ?? null}::text is null
-        or (vence is not null and vence >= ${filtros.venceDesde ?? null}::timestamptz))
-      and (${filtros.venceHasta ?? null}::text is null
-        or (vence is not null and vence <= ${filtros.venceHasta ?? null}::timestamptz))
-      and (${filtros.vencidas === true} = false
-        or (vence is not null and vence < now() and coalesce(archivada, false) = false
-          and estado not in ('listo', 'error')
-          and (fase is null or fase not in ('terminada', 'verificada', 'error', 'listo'))))
-    `;
-    const limit = Math.max(1, Math.min(200, filtros.limit ?? 50));
-    const limiteSql = Math.min(220, limit + 10);
-    const cols = sql`id, de, para, estado, fase, asunto, prioridad, vence, turno, turno_ext, ronda,
-      destino, ext, cc, relacionado_con, creada, terminada, archivada, archivada_en, canal`;
-    // tarea/resumen solo si se busca por texto (q); el resumen compacto no los devuelve.
-    const extraQ = filtros.q ? sql`, tarea, resumen` : sql``;
-    const activos = (await sql`select ${cols}${extraQ} from canal_tareas
-      where ${party} ${filtro}
-      order by creada desc, id desc limit ${limiteSql}`) as unknown as Record<string, unknown>[];
-    const papel = (await sql`select ${cols}${extraQ} from canal_papelera
-      where ${party} ${filtro}
-      order by creada desc, id desc limit ${limiteSql}`) as unknown as Record<string, unknown>[];
-    const docs: DocTarea[] = [];
-    const vistos = new Set<string>();
-    for (const r of [...papel, ...activos]) {
-      const d = filaDoc(r);
-      if (vistos.has(d.id)) continue;
-      vistos.add(d.id);
-      const fase = esFaseV2(d.fase) ? d.fase : d.estado;
-      docs.push({ ...d, estado: fase });
-    }
-    const cursor = filtros.cursor;
-    const filtrosFinal = cursor
-      ? { ...filtros, cursor }
-      : filtros;
-    return filtrarTareas(docs, filtrosFinal);
+    return this.lectura(async (sql) => {
+      const ccId = JSON.stringify([{ para: agente.id }]);
+      const ccNombre = JSON.stringify([{ para: agente.nombre }]);
+      const party = sql`(de = ${agente.id} or de::text = ${agente.nombre} or para = ${agente.id} or para::text = ${agente.nombre}
+        or cc @> ${ccId}::jsonb or cc @> ${ccNombre}::jsonb)`;
+      // Filtros empujados a SQL: no traer 500+500 filas completas para filtrar en memoria.
+      const filtro = sql`
+        and (${filtros.para ?? null}::text is null or para::text = ${filtros.para ?? null})
+        and (${filtros.de ?? null}::text is null or de::text = ${filtros.de ?? null})
+        and (${filtros.fase ?? null}::text is null or coalesce(fase, estado) = ${filtros.fase ?? null})
+        and (${filtros.asunto ?? null}::text is null
+          or strpos(lower(coalesce(asunto, '')), lower(${filtros.asunto ?? null})) > 0)
+        and (${filtros.q ?? null}::text is null
+          or strpos(lower(coalesce(asunto, '') || ' ' || coalesce(tarea, '') || ' ' || coalesce(resumen, '') || ' ' || id),
+            lower(${filtros.q ?? null})) > 0)
+        and (${filtros.desde ?? null}::text is null or creada >= ${filtros.desde ?? null}::timestamptz)
+        and (${filtros.hasta ?? null}::text is null or creada <= ${filtros.hasta ?? null}::timestamptz)
+        and (${filtros.prioridad ?? null}::text is null or coalesce(prioridad, 'normal') = ${filtros.prioridad ?? null})
+        and (${filtros.venceDesde ?? null}::text is null
+          or (vence is not null and vence >= ${filtros.venceDesde ?? null}::timestamptz))
+        and (${filtros.venceHasta ?? null}::text is null
+          or (vence is not null and vence <= ${filtros.venceHasta ?? null}::timestamptz))
+        and (${filtros.vencidas === true} = false
+          or (vence is not null and vence < now() and coalesce(archivada, false) = false
+            and estado not in ('listo', 'error')
+            and (fase is null or fase not in ('terminada', 'verificada', 'error', 'listo'))))
+      `;
+      const limit = Math.max(1, Math.min(200, filtros.limit ?? 50));
+      const limiteSql = Math.min(220, limit + 10);
+      const cols = sql`id, de, para, estado, fase, asunto, prioridad, vence, turno, turno_ext, ronda,
+        destino, ext, cc, relacionado_con, creada, terminada, archivada, archivada_en, canal`;
+      // tarea/resumen solo si se busca por texto (q); el resumen compacto no los devuelve.
+      const extraQ = filtros.q ? sql`, tarea, resumen` : sql``;
+      const activos = (await sql`select ${cols}${extraQ} from canal_tareas
+        where ${party} ${filtro}
+        order by creada desc, id desc limit ${limiteSql}`) as unknown as Record<string, unknown>[];
+      const papel = (await sql`select ${cols}${extraQ} from canal_papelera
+        where ${party} ${filtro}
+        order by creada desc, id desc limit ${limiteSql}`) as unknown as Record<string, unknown>[];
+      const docs: DocTarea[] = [];
+      const vistos = new Set<string>();
+      for (const r of [...papel, ...activos]) {
+        const d = filaDoc(r);
+        if (vistos.has(d.id)) continue;
+        vistos.add(d.id);
+        const fase = esFaseV2(d.fase) ? d.fase : d.estado;
+        docs.push({ ...d, estado: fase });
+      }
+      const cursor = filtros.cursor;
+      const filtrosFinal = cursor
+        ? { ...filtros, cursor }
+        : filtros;
+      return filtrarTareas(docs, filtrosFinal);
+    }, "listarTareas");
   }
   async rolesActividad(): Promise<ActividadRol[]> {
-    const sql = this.con();
     const agentes = await this.listarAgentes();
+    return this.lectura(async (sql) => {
     const acc = new Map<
       string,
       { ultima: string | null; fase: string | null }
@@ -578,6 +687,7 @@ export class SupaStore implements CanalStore {
         ultima_fase: x?.fase ?? null,
       };
     });
+    }, "rolesActividad");
   }
   async cerrarTarea(
     id: string,
@@ -589,7 +699,7 @@ export class SupaStore implements CanalStore {
       firmaResultado?: FirmaVerificada | null;
     },
   ) {
-    const sql = this.con();
+    return this.conTiempo(async (sql) => {
     const actual =
       await sql`select estado from canal_tareas where id = ${id} limit 1`;
     if (!actual[0]) return "no" as const;
@@ -602,9 +712,10 @@ export class SupaStore implements CanalStore {
         turno = case when fase is null then turno else null end
         where id = ${id}`;
     return "ok" as const;
+    });
   }
   async archivarTarea(id: string, por: string, motivo: string | null) {
-    const sql = this.con();
+    return this.conTiempo(async (sql) => {
     const rows = await sql`select * from canal_tareas where id = ${id} limit 1`;
     if (!rows[0]) {
       const enPapel =
@@ -615,8 +726,7 @@ export class SupaStore implements CanalStore {
     const t = filaDoc(rows[0] as Record<string, unknown>);
     const ahora = new Date().toISOString();
     const archivadaEn = t.archivada_en ?? ahora;
-    await sql.begin(async (tx) => {
-      await tx`insert into canal_papelera (id, de, para, tarea, dir, sesion, destino, estado, resumen, por, creada, terminada,
+      await sql`insert into canal_papelera (id, de, para, tarea, dir, sesion, destino, estado, resumen, por, creada, terminada,
           ext, firma, firma_resultado, archivada_por, motivo, archivada_en, adjuntos,
           asunto, relacionado_con, prioridad, vence, secreto, cc, fase, turno, turno_ext, ronda,
           verificado_por, verificada_en, archivada, idempotency_key, canal)
@@ -632,15 +742,16 @@ export class SupaStore implements CanalStore {
           ${t.fase ?? null}, ${t.turno ?? null}, ${t.turno_ext ?? null}, ${t.ronda ?? 0},
           ${t.verificado_por ?? null}, ${t.verificada_en ?? null},
           ${true}, ${t.idempotency_key ?? null}, ${t.canal ?? "v1"})`;
-      await tx`delete from canal_tareas where id = ${id}`;
-    });
+      await sql`delete from canal_tareas where id = ${id}`;
     return "ok" as const;
+    });
   }
   async purgar(corteIso: string) {
-    const sql = this.con();
-    const viejas =
-      await sql`select id from canal_tareas where estado = 'pendiente'
-        and (fase is null or fase = 'pendiente') and creada < ${corteIso} limit 200`;
+    const viejas = await this.lectura(
+      (sql) => sql`select id from canal_tareas where estado = 'pendiente'
+        and (fase is null or fase = 'pendiente') and creada < ${corteIso} limit 200`,
+      "purgar",
+    );
     let n = 0;
     for (const r of viejas as unknown as { id: string }[]) {
       const f = await this.archivarTarea(r.id, "purga", "auto");
@@ -649,8 +760,8 @@ export class SupaStore implements CanalStore {
     return n;
   }
   async papelera(agenteId: string, nombre: string) {
-    const sql = this.con();
-    const rows = (await sql`select * from canal_papelera
+    return this.lectura(async (sql) => {
+      const rows = (await sql`select * from canal_papelera
       where de = ${agenteId} or de::text = ${nombre} or para = ${agenteId} or para::text = ${nombre}
       order by archivada_en desc limit 50`) as unknown as Record<
       string,
@@ -671,10 +782,11 @@ export class SupaStore implements CanalStore {
         },
       } as unknown as DocTarea;
     });
+    }, "papelera");
   }
   async pendientesViejas(horas: number) {
-    const sql = this.con();
     const corte = new Date(Date.now() - horas * 3_600_000).toISOString();
+    return this.lectura(async (sql) => {
     const rows =
       (await sql`select t.para::text as para, coalesce(a.nombre, t.para::text) as nombre,
         count(*)::int as total, (array_agg(t.id order by t.creada asc))[1:20] as ids
@@ -689,9 +801,10 @@ export class SupaStore implements CanalStore {
         ids: string[];
       }[];
     return rows.map((r) => ({ ...r, ids: r.ids ?? [] }));
+    }, "pendientesViejas");
   }
   async telarana() {
-    const sql = this.con();
+    return this.lectura(async (sql) => {
     const agentes =
       (await sql`select id, nombre, descripcion, clave_publica as "clavePublica" from canal_agentes limit 200`) as unknown as {
         id: string;
@@ -771,5 +884,6 @@ export class SupaStore implements CanalStore {
       aristas,
       pendientes,
     };
+    }, "telarana");
   }
 }

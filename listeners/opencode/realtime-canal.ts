@@ -21,7 +21,7 @@
  *
  * Uso: bun realtime-canal.ts
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -120,13 +120,44 @@ let resultadosSembrados = existsSync(RES_SEED);
 const token = () => readFileSync(TOKEN_FILE, "utf8").trim();
 const TOPICO = "canal:" + createHash("sha256").update(token(), "utf8").digest("hex");
 
+const API_TIMEOUT_MS = 25_000;
+const API_REINTENTOS_S = [1_000, 2_000, 4_000];
+const dormir = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 async function api(ruta: string, init: RequestInit = {}) {
-  const r = await fetch(CANAL + ruta, {
-    ...init,
-    headers: { authorization: `Bearer ${token()}`, "content-type": "application/json", ...(init.headers ?? {}) },
-    signal: AbortSignal.timeout(60_000),
-  });
-  return { ok: r.ok, status: r.status, body: await r.json().catch(() => null) };
+  const metodo = (init.method ?? "GET").toUpperCase();
+  const headers = new Headers(init.headers);
+  if (!headers.has("content-type")) headers.set("content-type", "application/json");
+  headers.set("authorization", `Bearer ${token()}`);
+  if (metodo !== "GET" && metodo !== "HEAD" && !headers.has("idempotency-key"))
+    headers.set("idempotency-key", randomUUID());
+  for (let intento = 0; ; intento += 1) {
+    try {
+      const r = await fetch(CANAL + ruta, {
+        ...init,
+        method: metodo,
+        headers,
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      });
+      const body = await r.json().catch(() => null);
+      const reintentable = r.status === 546 || r.status >= 500;
+      if (reintentable && intento < API_REINTENTOS_S.length) {
+        const espera =
+          API_REINTENTOS_S[intento] + Math.floor(Math.random() * 250);
+        log(`api ${metodo} ${ruta} HTTP ${r.status}; reintento ${intento + 1}/${API_REINTENTOS_S.length} en ${espera}ms`);
+        await dormir(espera);
+        continue;
+      }
+      return { ok: r.ok, status: r.status, body };
+    } catch (err) {
+      if (intento >= API_REINTENTOS_S.length) throw err;
+      const espera =
+        API_REINTENTOS_S[intento] + Math.floor(Math.random() * 250);
+      log(`api ${metodo} ${ruta} error red/timeout; reintento ${intento + 1}/${API_REINTENTOS_S.length} en ${espera}ms`);
+      await dormir(espera);
+    }
+  }
 }
 
 async function miId(): Promise<string> {
@@ -326,15 +357,23 @@ async function procesarRevision(rec: Record<string, unknown>) {
   try {
   const d = await api(
     `/api/canal/tareas/${encodeURIComponent(id)}?formato=bloques`,
-  );
+  ).catch((err) => {
+    log(`revision ${id}: error api ${String(err).slice(0, 120)}`);
+    return null;
+  });
+  if (!d || !d.ok) {
+    if (d?.status && d.status >= 500) programarBarrido();
+    log(`revision ${id}: no se pudo leer (${d?.status ?? "red"})`);
+    return;
+  }
   const b = d.body as {
     sobre?: { para?: string; de?: string };
     encargo?: { tarea?: string; sesion?: string | null };
     estado?: { fase?: string; ronda?: number; turno?: string | null };
     revisiones?: { tipo?: string; resumen?: string; ronda?: number }[];
   } | null;
-  if (!d.ok || !b?.sobre || !b?.estado) {
-    log(`revision ${id}: no se pudo leer (${d.status})`);
+  if (!b?.sobre || !b?.estado) {
+    log(`revision ${id}: respuesta sin datos`);
     return;
   }
   const fase = String(b.estado.fase ?? "");
@@ -420,9 +459,19 @@ async function procesarAviso(aviso: Record<string, unknown>) {
   avisosEnCurso.add(clave);
   try {
     log(`realtime ${evento} id=${id} estado=${String(aviso.estado ?? "")}`);
-    const d = await api(`/api/canal/tareas/${encodeURIComponent(id)}`);
+    const d = await api(`/api/canal/tareas/${encodeURIComponent(id)}`).catch((err) => {
+      log(`aviso ${clave} error api ${String(err).slice(0, 120)}`);
+      return null;
+    });
+    if (!d) {
+      programarBarrido();
+      return;
+    }
     const hilo = d.body as Record<string, unknown> | null;
-    if (!d.ok || !hilo) return;
+    if (!d.ok || !hilo) {
+      if (!d.ok) programarBarrido();
+      return;
+    }
     if (evento === "tarea_nueva") {
       void alInsertar(hilo);
       return;
@@ -523,7 +572,7 @@ function conectar(uuid: string) {
           log(`realtime privado ok rol=${ROL}`);
           if (conectado) {
             log(`realtime reconectado; sincronizando pendientes rol=${ROL}`);
-            void barrer();
+            programarBarrido(0);
           }
           conectado = true;
         } else if (respuesta === "error") {
@@ -605,10 +654,39 @@ setInterval(() => {
 }, 20_000);
 
 // Barrido de recuperacion: solo al arrancar y al reconectar (sin polling).
+// Si falla, deja el barrido pendiente y lo reintenta con backoff (sin bucle periodico).
+let barriendo = false;
+let barridoPendiente = false;
+let barridoBackoff = 1_000;
+let barridoTimeout: ReturnType<typeof setTimeout> | null = null;
+
+function programarBarrido(delay = barridoBackoff) {
+  barridoPendiente = true;
+  if (barriendo || barridoTimeout) return;
+  const espera = Math.max(0, Math.round(delay + Math.random() * 250));
+  log(`barrido pendiente; reintento en ${espera}ms`);
+  barridoTimeout = setTimeout(() => {
+    barridoTimeout = null;
+    void barrer();
+  }, espera);
+}
+
 async function barrer() {
+  if (barriendo) {
+    barridoPendiente = true;
+    return;
+  }
+  if (barridoTimeout) {
+    clearTimeout(barridoTimeout);
+    barridoTimeout = null;
+  }
+  barriendo = true;
+  barridoPendiente = false;
+  let ok = true;
   try {
     const r = await api("/api/canal/bandeja/mias?limit=50");
     if (!r.ok) {
+      ok = false;
       log(`barrido error HTTP ${r.status}`);
     } else {
       const activas = ((r.body as { tareas?: any[] } | null)?.tareas ?? []).filter(
@@ -634,7 +712,10 @@ async function barrer() {
           continue;
         const d = await api(`/api/canal/tareas/${encodeURIComponent(id)}`);
         const hilo = d.body as Record<string, unknown> | null;
-        if (!d.ok || !hilo) continue;
+        if (!d.ok || !hilo) {
+          ok = false;
+          continue;
+        }
         const fase = String(hilo.fase ?? hilo.estado ?? "");
         if (esPara && fase === "fix") {
           void procesarRevision(hilo);
@@ -666,10 +747,11 @@ async function barrer() {
       `/api/canal/tareas?de=${encodeURIComponent(ROL)}&limit=200`,
     );
     if (!tr.ok) {
+      ok = false;
       log(`barrido resultados error HTTP ${tr.status}`);
       return;
     }
-    const lista = ((tr.body as { tareas?: any[] } | null)?.tareas ?? []);
+    const lista = (tr.body as { tareas?: any[] } | null)?.tareas ?? [];
     const mias = lista.filter(
       (a) =>
         (a?.de === ROL || a?.de === uuid) &&
@@ -691,7 +773,10 @@ async function barrer() {
         if (cola.some((x) => x.id === id && x.resultado === estado)) continue;
         const d = await api(`/api/canal/tareas/${encodeURIComponent(id)}`);
         const hilo = d.body as Record<string, unknown> | null;
-        if (!d.ok || !hilo) continue;
+        if (!d.ok || !hilo) {
+          ok = false;
+          continue;
+        }
         const destino = String(hilo.destino ?? "");
         if (!destino.startsWith(PREFIJO)) {
           vistos.add(clave);
@@ -702,7 +787,21 @@ async function barrer() {
       }
     }
   } catch (e) {
+    ok = false;
     log(`barrido error: ${String(e).slice(0, 120)}`);
+  } finally {
+    barriendo = false;
+    if (!ok) {
+      const espera = barridoBackoff;
+      barridoBackoff = Math.min(barridoBackoff * 2, 60_000);
+      programarBarrido(espera);
+    } else {
+      barridoBackoff = 1_000;
+      if (barridoPendiente) {
+        barridoPendiente = false;
+        void barrer();
+      }
+    }
   }
 }
 
